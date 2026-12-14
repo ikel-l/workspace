@@ -163,8 +163,8 @@ jobs:
 
           export XDG_DATA_DIRS="$BREW_PREFIX/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
 
-          export PYTHON="$PYTHON_BIN"
           export QMAKE="$QT_BIN/qmake"
+          export PKG_CONFIG="$BREW_PREFIX/bin/pkg-config"
 
           {
             echo "$BREW_PREFIX/bin"
@@ -177,8 +177,8 @@ jobs:
 
           {
             echo "BREW_PREFIX=$BREW_PREFIX"
-            echo "PYTHON=$PYTHON_BIN"
-            echo "PYTHON_BIN=$PYTHON_BIN"
+            echo "PYTHON_BASE=$PYTHON_BIN"
+            echo "PKG_CONFIG=$PKG_CONFIG"
             echo "QT_PREFIX=$QT_PREFIX"
             echo "QT_BIN=$QT_BIN"
             echo "QMAKE=$QMAKE"
@@ -191,7 +191,6 @@ jobs:
 
           "$PYTHON_BIN" --version
           "$PYTHON_BIN" -m pip --version
-          "$PYTHON_BIN" -m pip install pyparsing
 
           echo "========================================"
           echo "Checking build tools"
@@ -276,25 +275,52 @@ jobs:
 
           mkdir -p build/debug
 
-          /opt/homebrew/bin/python3.11 -m venv venv
-          source venv/bin/activate
+          unset PYTHONPATH PYTHONHOME
 
-          python -m pip install --upgrade pip setuptools wheel
+          VENV_DIR="$GITHUB_WORKSPACE/venv"
+          "$PYTHON_BASE" -m venv "$VENV_DIR"
+          source "$VENV_DIR/bin/activate"
 
-          pip install -r requirements.txt
-          pip install pyparsing krb5 "Nuitka==4.0.8" ordered-set zstandard imageio
+          export PATH="$VIRTUAL_ENV/bin:$QT_BIN:$BREW_PREFIX/bin:$BREW_PREFIX/sbin:$PATH"
+          export PYTHON="$VIRTUAL_ENV/bin/python3"
+          export PYTHON_BIN="$PYTHON"
 
-          python --version | tee build/debug/python-version.txt
-          pip --version | tee build/debug/pip-version.txt
-          pip freeze | sort | tee build/debug/pip-freeze.txt
+          "$PYTHON" -m pip install --upgrade pip setuptools wheel
+          "$PYTHON" -m pip install -r requirements.txt
+          "$PYTHON" -m pip install meson pyparsing krb5 "Nuitka==4.0.8" ordered-set zstandard imageio
+
+          hash -r
+
+          test "$(command -v python3)" = "$PYTHON"
+          test "$(command -v meson)" = "$VIRTUAL_ENV/bin/meson"
+
+          "$PYTHON" -c 'import sys, pyparsing, mesonbuild; print(sys.executable); print(sys.version); print("pyparsing:", pyparsing.__version__)'
+          meson --version
+          ninja --version
+
+          echo "$VIRTUAL_ENV/bin" >> "$GITHUB_PATH"
+
+          {
+            echo "VIRTUAL_ENV=$VIRTUAL_ENV"
+            echo "PYTHON=$PYTHON"
+            echo "PYTHON_BIN=$PYTHON_BIN"
+            echo "PYTHONPATH="
+            echo "PYTHONHOME="
+          } >> "$GITHUB_ENV"
+
+          "$PYTHON" --version | tee build/debug/python-version.txt
+          "$PYTHON" -m pip --version | tee build/debug/pip-version.txt
+          "$PYTHON" -m pip freeze | sort | tee build/debug/pip-freeze.txt
 
       - name: Clean Python caches
         shell: bash
         run: |
           set -euxo pipefail
 
-          find . -type d -name "__pycache__" -prune -exec rm -rf {} +
-          find . -type f -name "*.pyc" -delete
+          find . \( -path ./venv -o -path ./.git \) -prune -o \
+            -type d -name "__pycache__" -prune -exec rm -rf {} +
+          find . \( -path ./venv -o -path ./.git \) -prune -o \
+            -type f -name "*.pyc" -exec rm -f {} +
 
       - name: Debug transport files before build
         shell: bash
@@ -322,7 +348,8 @@ jobs:
 
           mkdir -p build/debug
 
-          source venv/bin/activate
+          unset PYTHONPATH PYTHONHOME
+          source "$GITHUB_WORKSPACE/venv/bin/activate"
 
           rm -rf spice-full
           unzip spice-full.zip
@@ -337,25 +364,29 @@ jobs:
 
           cd spice-full
 
-          export PATH="/opt/homebrew/bin:/opt/homebrew/sbin:$PATH"
-          export PKG_CONFIG="/opt/homebrew/bin/pkg-config"
-          export PKG_CONFIG_PATH="/opt/homebrew/opt/cyrus-sasl/lib/pkgconfig:/opt/homebrew/lib/pkgconfig:/opt/homebrew/share/pkgconfig:${PKG_CONFIG_PATH:-}"
-          export CPPFLAGS="-I/opt/homebrew/include"
-          export LDFLAGS="-L/opt/homebrew/lib"
-          export MACOSX_DEPLOYMENT_TARGET="14.0"
-          export PYTHON="/opt/homebrew/bin/python3"
-          export PYTHONPATH="$HOME/Library/Python/3.11/lib/python/site-packages:${PYTHONPATH:-}"
+          export PATH="$VIRTUAL_ENV/bin:$QT_BIN:$BREW_PREFIX/bin:$BREW_PREFIX/sbin:$PATH"
+          export PYTHON="$VIRTUAL_ENV/bin/python3"
+          export PYTHON_BIN="$PYTHON"
+          export PKG_CONFIG="$BREW_PREFIX/bin/pkg-config"
+          export PKG_CONFIG_PATH="$BREW_PREFIX/opt/cyrus-sasl/lib/pkgconfig:$BREW_PREFIX/lib/pkgconfig:$BREW_PREFIX/share/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+          export CPPFLAGS="-I$BREW_PREFIX/include"
+          export LDFLAGS="-L$BREW_PREFIX/lib"
 
+          hash -r
+
+          test "$(command -v python3)" = "$PYTHON"
+          test "$(command -v meson)" = "$VIRTUAL_ENV/bin/meson"
+
+          "$PYTHON" --version
+          "$PYTHON" -c 'import sys, pyparsing, mesonbuild; print(sys.executable); print("pyparsing OK for meson:", pyparsing.__version__)'
           meson --version
           ninja --version
           pkg-config --modversion libsasl2
           pkg-config --libs libsasl2
 
-          /opt/homebrew/bin/python3 -c "import pyparsing; print('pyparsing OK for meson')"
-
           mkdir -p build/spice/usr/share/locale/ru/LC_MESSAGES
 
-          make
+          make PYTHON="$PYTHON" MESON="$VIRTUAL_ENV/bin/meson"
 
           cd ..
 
@@ -376,11 +407,16 @@ jobs:
 
           mkdir -p build/debug
 
-          source venv/bin/activate
+          unset PYTHONPATH PYTHONHOME
+          source "$GITHUB_WORKSPACE/venv/bin/activate"
 
-          export PATH="/opt/homebrew/bin:/opt/homebrew/sbin:$PATH"
-          export PKG_CONFIG_PATH="/opt/homebrew/lib/pkgconfig:/opt/homebrew/share/pkgconfig:${PKG_CONFIG_PATH:-}"
-          export MACOSX_DEPLOYMENT_TARGET="14.0"
+          export PATH="$VIRTUAL_ENV/bin:$QT_BIN:$BREW_PREFIX/bin:$BREW_PREFIX/sbin:$PATH"
+          export PYTHON="$VIRTUAL_ENV/bin/python3"
+          export PYTHON_BIN="$PYTHON"
+          export PKG_CONFIG_PATH="$BREW_PREFIX/lib/pkgconfig:$BREW_PREFIX/share/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+
+          hash -r
+          test "$(command -v python3)" = "$PYTHON"
 
           ./rebuild.sh
 
@@ -388,7 +424,7 @@ jobs:
           mkdir -p dist-mac
 
           # The spec uses the repository-relative venv/bin/python path.
-          python tools/build_client.py
+          "$PYTHON" tools/build_client.py
           test -d "dist-mac/Gorizont-VS-VDI.app"
           test -x "dist-mac/Gorizont-VS-VDI.app/Contents/MacOS/Gorizont-VS-VDI"
 
@@ -430,36 +466,8 @@ jobs:
           PKG_FILE="$(find build -maxdepth 1 -type f \( \
             -name 'Gorizont-VS-VDI-Client-Setup-*.pkg' -o \
             -name 'Gorizont-VS-VDI-With-SPICE-*.pkg' \
-          \) | sort | head -n 1)"
+          \) | sort | sed -n '1p')"
 
           if [ -z "${PKG_FILE:-}" ]; then
             echo "ERROR: final PKG not found"
-            find build -maxdepth 1 -type f -print || true
-            exit 1
-          fi
-
-          echo "$PKG_FILE" | tee build/debug/final-pkg-path.txt
-
-          pkgutil --expand-full "$PKG_FILE" /tmp/pkg-expand
-
-          find /tmp/pkg-expand -maxdepth 8 -type f | sort | tee build/debug/expanded-pkg-files.txt
-
-      - name: Upload PKG artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: Gorizont-VS-VDI-Client-Setup-arm64
-          path: build/Gorizont-VS-VDI-Client-Setup-*.pkg
-
-      - name: Upload component package for debug
-        uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: macos-component-pkg-debug
-          path: build/component.pkg
-
-      - name: Upload debug info
-        uses: actions/upload-artifact@v4
-        if: always()
-        with:
-          name: macos-build-debug
-          path: build/debug/
+            find build -maxdep
