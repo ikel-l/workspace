@@ -1,87 +1,138 @@
-# This script requires create-dmg to be installed from https://github.com/sindresorhus/create-dmg
-BUILD_CONFIG=$1
+#!/usr/bin/env bash
+# Usage: bash ./scripts/generate-dmg.sh Debug|Release
+set -Eeuo pipefail
+trap 'printf "ERROR at line %s: %s\n" "$LINENO" "$BASH_COMMAND" >&2' ERR
+fail() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 
-fail()
-{
-	echo "$1" 1>&2
-	exit 1
+CONFIG="${1:-}"
+[[ "$CONFIG" == Debug || "$CONFIG" == Release ]] || fail 'Usage: generate-dmg.sh Debug|Release'
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
+# If this script is kept in the repository root instead of scripts/, use ROOT=$PWD.
+[[ -f "$ROOT/gorizontvs-protocol.pro" ]] || ROOT="$(pwd -P)"
+[[ -f "$ROOT/gorizontvs-protocol.pro" ]] || fail 'Run from project root or place script in scripts/'
+BUILD="$ROOT/build/build-$CONFIG"
+OUT="$ROOT/build/installer-$CONFIG"
+VERSION="$(tr -d '\r\n' < "$ROOT/app/version.txt")"
+[[ -n "$VERSION" ]] || fail 'app/version.txt is empty'
+IDENTITY="${SIGNING_IDENTITY:-${SIGNING_PROVIDER_SHORTNAME:-}}"
+NOTARY="${NOTARY_KEYCHAIN_PROFILE:-}"
+for tool in qmake make sysctl dsymutil macdeployqt codesign create-dmg file cmp; do
+  command -v "$tool" >/dev/null || fail "Missing tool: $tool"
+done
+if [[ -n "$NOTARY" && -z "$IDENTITY" ]]; then fail 'Notarization requires Developer ID Application signing'; fi
+if [[ -n "$IDENTITY" ]]; then
+  git -C "$ROOT" diff-index --quiet HEAD -- || fail 'Tracked changes present; refusing signed release'
+fi
+
+printf 'Cleaning output directories\n'
+rm -rf "$BUILD" "$OUT"
+mkdir -p "$BUILD" "$OUT"
+printf 'Configuring project\n'
+(cd "$BUILD" && qmake "$ROOT/gorizontvs-protocol.pro" QMAKE_APPLE_DEVICE_ARCHS=arm64)
+printf 'Compiling %s\n' "$CONFIG"
+(cd "$BUILD" && make -j"$(sysctl -n hw.logicalcpu)" "$(printf '%s' "$CONFIG" | tr '[:upper:]' '[:lower:]')")
+APP="$BUILD/app/gorizontvs-protocol.app"
+BIN="$APP/Contents/MacOS/gorizontvs-protocol"
+[[ -f "$BIN" ]] || fail "Missing binary: $BIN"
+[[ -f "$APP/Contents/Info.plist" ]] || fail 'App Info.plist is missing'
+printf 'Saving dSYM\n'
+ds="${BUILD}/gorizontvs-protocol-${VERSION}.dsym"
+dsymutil "$BIN" -o "$ds"
+cp -R "$ds" "$OUT/"
+printf 'Deploying Qt\n'
+args=(-appstore-compliant)
+[[ "$CONFIG" != Debug ]] || args+=(-use-debug-libs)
+macdeployqt "$APP" "${args[@]}"
+printf 'Removing bundled dSYM\n'
+find "$APP" -type d -name '*.dSYM' -prune -exec rm -rf {} +
+
+# Some SDL distributions ship copied directory trees instead of framework symlinks.
+# Repair only a well-known A-version framework layout, and refuse mismatched binaries.
+repair_framework() {
+  local fw="$1" name="$2" item
+  [[ -d "$fw" ]] || return 0
+  [[ -d "$fw/Versions/A" ]] || fail "Missing Versions/A: $fw"
+  [[ -f "$fw/Versions/A/$name" ]] || fail "Missing framework binary: $fw/Versions/A/$name"
+  if [[ -e "$fw/Versions/Current" && ! -L "$fw/Versions/Current" ]]; then
+    [[ -f "$fw/Versions/Current/$name" ]] || fail "Invalid Versions/Current: $fw"
+    cmp -s "$fw/Versions/Current/$name" "$fw/Versions/A/$name" || fail "Different framework versions; refusing to delete: $fw"
+    rm -rf "$fw/Versions/Current"
+  fi
+  [[ -e "$fw/Versions/Current" || -L "$fw/Versions/Current" ]] || ln -s A "$fw/Versions/Current"
+  for item in "$name" Headers Resources; do
+    [[ -e "$fw/Versions/A/$item" || -L "$fw/Versions/A/$item" ]] || continue
+    if [[ -e "$fw/$item" && ! -L "$fw/$item" ]]; then
+      if [[ "$item" == "$name" ]]; then
+        cmp -s "$fw/$item" "$fw/Versions/A/$item" || fail "Different root framework binary: $fw"
+      fi
+      rm -rf "$fw/$item"
+    fi
+    [[ -e "$fw/$item" || -L "$fw/$item" ]] || ln -s "Versions/Current/$item" "$fw/$item"
+  done
+  [[ -L "$fw/Versions/Current" ]] || fail "Framework Current is not symlink: $fw"
 }
 
-if [ "$BUILD_CONFIG" != "Debug" ] && [ "$BUILD_CONFIG" != "Release" ]; then
-  fail "Invalid build configuration - expected 'Debug' or 'Release'"
-fi
+printf 'Repairing SDL framework layouts\n'
+for name in SDL2 SDL2_ttf; do
+  repair_framework "$APP/Contents/Frameworks/$name.framework" "$name"
+done
 
-BUILD_ROOT=$PWD/build
-SOURCE_ROOT=$PWD
-BUILD_FOLDER=$BUILD_ROOT/build-$BUILD_CONFIG
-INSTALLER_FOLDER=$BUILD_ROOT/installer-$BUILD_CONFIG
-VERSION=`cat $SOURCE_ROOT/app/version.txt`
+SIGN_ID="${IDENTITY:--}"
+sign_args=(--force --sign "$SIGN_ID")
+if [[ -n "$IDENTITY" ]]; then sign_args+=(--options runtime --timestamp); fi
 
-if [ "$SIGNING_PROVIDER_SHORTNAME" == "" ]; then
-  SIGNING_PROVIDER_SHORTNAME=$SIGNING_IDENTITY
-fi
-if [ "$SIGNING_IDENTITY" == "" ]; then
-  SIGNING_IDENTITY=$SIGNING_PROVIDER_SHORTNAME
-fi
+# Sign individual Mach-O files first, then their containing framework bundles.
+# Never sign the main executable separately: the outer .app is signed last.
+printf 'Signing nested Mach-O files\n'
+while IFS= read -r -d '' path; do
+  [[ "$path" != "$BIN" ]] || continue
+  [[ "$path" != *'.framework/'* ]] || continue
+  if file -b "$path" | grep -q 'Mach-O'; then
+    printf 'Signing: %s\n' "$path"
+    codesign "${sign_args[@]}" "$path"
+  fi
+done < <(find "$APP/Contents" -type f -print0)
 
-[ "$SIGNING_IDENTITY" == "" ] || git diff-index --quiet HEAD -- || fail "Signed release builds must not have unstaged changes!"
+printf 'Signing nested frameworks\n'
+while IFS= read -r -d '' fw; do
+  printf 'Signing framework: %s\n' "$fw"
+  codesign "${sign_args[@]}" "$fw"
+done < <(find "$APP/Contents" -depth -type d -name '*.framework' -print0)
 
-echo Cleaning output directories
-rm -rf $BUILD_FOLDER
-rm -rf $INSTALLER_FOLDER
-mkdir $BUILD_ROOT
-mkdir $BUILD_FOLDER
-mkdir $INSTALLER_FOLDER
+printf 'Signing nested application bundles\n'
+while IFS= read -r -d '' nested; do
+  codesign "${sign_args[@]}" "$nested"
+done < <(find "$APP/Contents" -depth -type d \( -name '*.app' -o -name '*.xpc' -o -name '*.appex' \) -print0)
 
-echo Configuring the project
-pushd $BUILD_FOLDER
-qmake $SOURCE_ROOT/moonlight-qt.pro QMAKE_APPLE_DEVICE_ARCHS="x86_64 arm64" || fail "Qmake failed!"
-popd
+printf 'Signing main app\n'
+codesign "${sign_args[@]}" "$APP"
+printf 'Verifying app bundle\n'
+codesign --verify --deep --strict --verbose=4 "$APP"
+printf 'Verifying embedded Mach-O signatures\n'
+while IFS= read -r -d '' path; do
+  if file -b "$path" | grep -q 'Mach-O'; then
+    codesign --verify --strict "$path" || fail "Invalid Mach-O signature: $path"
+  fi
+done < <(find "$APP/Contents" -type f -print0)
 
-echo Compiling Moonlight in $BUILD_CONFIG configuration
-pushd $BUILD_FOLDER
-make -j$(sysctl -n hw.logicalcpu) $(echo "$BUILD_CONFIG" | tr '[:upper:]' '[:lower:]') || fail "Make failed!"
-popd
-
-echo Saving dSYM file
-pushd $BUILD_FOLDER
-dsymutil app/Moonlight.app/Contents/MacOS/Moonlight -o Moonlight-$VERSION.dsym || fail "dSYM creation failed!"
-cp -R Moonlight-$VERSION.dsym $INSTALLER_FOLDER || fail "dSYM copy failed!"
-popd
-
-echo Creating app bundle
-EXTRA_ARGS=
-if [ "$BUILD_CONFIG" == "Debug" ]; then EXTRA_ARGS="$EXTRA_ARGS -use-debug-libs"; fi
-echo Extra deployment arguments: $EXTRA_ARGS
-macdeployqt $BUILD_FOLDER/app/Moonlight.app $EXTRA_ARGS -qmldir=$SOURCE_ROOT/app/gui -appstore-compliant || fail "macdeployqt failed!"
-
-echo Removing dSYM files from app bundle
-find $BUILD_FOLDER/app/Moonlight.app/ -name '*.dSYM' | xargs rm -rf
-
-if [ "$SIGNING_IDENTITY" != "" ]; then
-  echo Signing app bundle
-  codesign --force --deep --options runtime --timestamp --sign "$SIGNING_IDENTITY" $BUILD_FOLDER/app/Moonlight.app || fail "Signing failed!"
-fi
-
-echo Creating DMG
-if [ "$SIGNING_IDENTITY" != "" ]; then
-  create-dmg $BUILD_FOLDER/app/Moonlight.app $INSTALLER_FOLDER --identity="$SIGNING_IDENTITY" || fail "create-dmg failed!"
+printf 'Creating DMG\n'
+if [[ -n "$IDENTITY" ]]; then
+  create-dmg "$APP" "$OUT" "--identity=$IDENTITY"
 else
-  create-dmg $BUILD_FOLDER/app/Moonlight.app $INSTALLER_FOLDER
-  case $? in
-    0) ;;
-    2) ;;
-    *) fail "create-dmg failed!";;
-  esac
+  # create-dmg sometimes returns 2 for an unsigned image; require a real output file.
+  status=0
+  create-dmg "$APP" "$OUT" || status=$?
+  [[ "$status" == 0 || "$status" == 2 ]] || fail "create-dmg exited with $status"
 fi
-
-if [ "$NOTARY_KEYCHAIN_PROFILE" != "" ]; then
-  echo Uploading to App Notary service
-  xcrun notarytool submit --keychain-profile "$NOTARY_KEYCHAIN_PROFILE" --wait $INSTALLER_FOLDER/Moonlight\ $VERSION.dmg || fail "Notary submission failed"
-
-  echo Stapling notary ticket to DMG
-  xcrun stapler staple -v $INSTALLER_FOLDER/Moonlight\ $VERSION.dmg || fail "Notary ticket stapling failed!"
+DMG="$OUT/gorizontvs-protocol $VERSION.dmg"
+[[ -s "$DMG" ]] || fail "DMG not found: $DMG"
+if [[ -n "$NOTARY" ]]; then
+  command -v xcrun >/dev/null || fail 'xcrun not found'
+  printf 'Notarizing DMG\n'
+  xcrun notarytool submit --keychain-profile "$NOTARY" --wait "$DMG"
+  xcrun stapler staple -v "$DMG"
+  xcrun stapler validate "$DMG"
 fi
-
-mv $INSTALLER_FOLDER/Moonlight\ $VERSION.dmg $INSTALLER_FOLDER/Moonlight-$VERSION.dmg
-echo Build successful
+FINAL="$OUT/gorizontvs-protocol-$VERSION.dmg"
+mv "$DMG" "$FINAL"
+printf 'Build successful: %s\n' "$FINAL"

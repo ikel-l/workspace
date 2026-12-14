@@ -98,5 +98,5 @@ jobs:
         run: | 
           cd gorizontvs-protocol
           chmod +x  scripts/build-appimage.sh
-          ./scripts/build-appimage.sh
+          ./scripts/generate-dmg.sh Release
 
