@@ -53,89 +53,223 @@ jobs:
         run: |
           set -euxo pipefail
 
-          trap 'rc=$?; echo "ERROR: line $LINENO: $BASH_COMMAND (exit $rc)" >&2' ERR
-
           mkdir -p build/debug
 
-          brew install \
-            python@3.11 \
-            krb5 \
-            gstreamer \
-            ccache \
-            glib \
-            pixman \
-            gdk-pixbuf \
-            librsvg \
-            shared-mime-info \
-            adwaita-icon-theme \
-            hicolor-icon-theme \
-            meson \
-            ninja \
-            opus \
-            jpeg-turbo \
-            openssl@3 \
-            libusb \
-            gettext \
-            cyrus-sasl \
-            pkgconf \
-            ffmpeg \
-            x264 \
-            x265 \
-            aom \
-            dav1d \
-            libvpx \
-            svt-av1 \
-            libogg \
-            libvorbis \
-            flac \
-            lame \
-            fdk-aac \
-            libass \
-            libpng \
-            webp \
-            jpeg-xl \
-            xz \
-            mpdecimal \
-            expat \
-            graphene \
-            2>&1 | tee build/debug/brew-install.log
+          export HOMEBREW_NO_AUTO_UPDATE=1
+          export HOMEBREW_NO_INSTALL_CLEANUP=1
+          export HOMEBREW_NO_ANALYTICS=1
+          export HOMEBREW_NO_COLOR=1
 
           BREW_PREFIX="$(brew --prefix)"
+
+          FORMULAS=(
+            python@3.11
+            qt
+            krb5
+            gstreamer
+            ccache
+            glib
+            pixman
+            gdk-pixbuf
+            librsvg
+            shared-mime-info
+            adwaita-icon-theme
+            hicolor-icon-theme
+            meson
+            ninja
+            cmake
+            opus
+            jpeg-turbo
+            openssl@3
+            libusb
+            gettext
+            cyrus-sasl
+            pkgconf
+            ffmpeg
+            x264
+            x265
+            aom
+            dav1d
+            libvpx
+            svt-av1
+            libogg
+            libvorbis
+            flac
+            lame
+            fdk-aac
+            libass
+            libpng
+            webp
+            jpeg-xl
+            xz
+            mpdecimal
+            expat
+            graphene
+          )
+
+          FAILED=()
+          FAILED_COUNT=0
+
+          for formula in "${FORMULAS[@]}"; do
+            echo "========================================"
+            echo "Installing: $formula"
+            echo "========================================"
+
+            if brew install "$formula" 2>&1 | tee "build/debug/brew-${formula}.log"; then
+              echo "SUCCESS: $formula"
+            else
+              STATUSES=("${PIPESTATUS[@]}")
+
+              echo "::error::Failed to install $formula (brew=${STATUSES[0]}, tee=${STATUSES[1]})"
+
+              FAILED+=("$formula")
+              FAILED_COUNT=$((FAILED_COUNT + 1))
+            fi
+          done
+
+          brew list --versions | sort | tee build/debug/brew-versions.txt
+
+          if [ "$FAILED_COUNT" -gt 0 ]; then
+            echo "========================================"
+            echo "FAILED HOMEBREW PACKAGES:"
+            printf ' - %s\n' "${FAILED[@]}"
+            echo "========================================"
+            exit 1
+          fi
+
           PYTHON_PREFIX="$(brew --prefix python@3.11)"
           PYTHON_BIN="$PYTHON_PREFIX/bin/python3.11"
 
-          export PATH="$PYTHON_PREFIX/libexec/bin:$BREW_PREFIX/bin:$BREW_PREFIX/sbin:$PATH"
+          QT_PREFIX="$(brew --prefix qt)"
+          QTBASE_PREFIX="$(brew --prefix qtbase)"
+          QT_BIN="$QT_PREFIX/bin"
 
-          echo "$BREW_PREFIX/bin" >> "$GITHUB_PATH"
-          echo "$BREW_PREFIX/sbin" >> "$GITHUB_PATH"
-          echo "$PYTHON_PREFIX/libexec/bin" >> "$GITHUB_PATH"
+          if [ ! -x "$QT_BIN/qmake" ]; then
+            QT_BIN="$QTBASE_PREFIX/bin"
+          fi
+
+          GSTREAMER_PREFIX="$(brew --prefix gstreamer)"
+          KRB5_PREFIX="$(brew --prefix krb5)"
+          OPENSSL_PREFIX="$(brew --prefix openssl@3)"
+          SASL_PREFIX="$(brew --prefix cyrus-sasl)"
+          EXPAT_PREFIX="$(brew --prefix expat)"
+
+          export PATH="$QT_BIN:$QT_PREFIX/bin:$PYTHON_PREFIX/libexec/bin:$PYTHON_PREFIX/bin:$BREW_PREFIX/bin:$BREW_PREFIX/sbin:$PATH"
+
+          export PKG_CONFIG_PATH="$BREW_PREFIX/lib/pkgconfig:$BREW_PREFIX/share/pkgconfig:$GSTREAMER_PREFIX/lib/pkgconfig:$KRB5_PREFIX/lib/pkgconfig:$OPENSSL_PREFIX/lib/pkgconfig:$SASL_PREFIX/lib/pkgconfig:$EXPAT_PREFIX/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+
+          export CMAKE_PREFIX_PATH="$QT_PREFIX:$QTBASE_PREFIX:$BREW_PREFIX:$KRB5_PREFIX:$OPENSSL_PREFIX:$SASL_PREFIX:$EXPAT_PREFIX${CMAKE_PREFIX_PATH:+:$CMAKE_PREFIX_PATH}"
+
+          export GST_PLUGIN_PATH="$GSTREAMER_PREFIX/lib/gstreamer-1.0${GST_PLUGIN_PATH:+:$GST_PLUGIN_PATH}"
+
+          export XDG_DATA_DIRS="$BREW_PREFIX/share:${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
+
+          export PYTHON="$PYTHON_BIN"
+          export QMAKE="$QT_BIN/qmake"
+
+          {
+            echo "$BREW_PREFIX/bin"
+            echo "$BREW_PREFIX/sbin"
+            echo "$PYTHON_PREFIX/bin"
+            echo "$PYTHON_PREFIX/libexec/bin"
+            echo "$QT_PREFIX/bin"
+            echo "$QT_BIN"
+          } >> "$GITHUB_PATH"
+
+          {
+            echo "BREW_PREFIX=$BREW_PREFIX"
+            echo "PYTHON=$PYTHON_BIN"
+            echo "PYTHON_BIN=$PYTHON_BIN"
+            echo "QT_PREFIX=$QT_PREFIX"
+            echo "QT_BIN=$QT_BIN"
+            echo "QMAKE=$QMAKE"
+            echo "GSTREAMER_PREFIX=$GSTREAMER_PREFIX"
+            echo "PKG_CONFIG_PATH=$PKG_CONFIG_PATH"
+            echo "CMAKE_PREFIX_PATH=$CMAKE_PREFIX_PATH"
+            echo "GST_PLUGIN_PATH=$GST_PLUGIN_PATH"
+            echo "XDG_DATA_DIRS=$XDG_DATA_DIRS"
+          } >> "$GITHUB_ENV"
 
           "$PYTHON_BIN" --version
           "$PYTHON_BIN" -m pip --version
-
           "$PYTHON_BIN" -m pip install pyparsing
-
           "$PYTHON_BIN" -c "import pyparsing; print('pyparsing OK:', pyparsing.__version__)"
 
-          export PKG_CONFIG_PATH="$BREW_PREFIX/lib/pkgconfig:$BREW_PREFIX/share/pkgconfig:$BREW_PREFIX/opt/krb5/lib/pkgconfig:$BREW_PREFIX/opt/openssl@3/lib/pkgconfig:$BREW_PREFIX/opt/cyrus-sasl/lib/pkgconfig:$BREW_PREFIX/opt/expat/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+          echo "========================================"
+          echo "Checking build tools"
+          echo "========================================"
 
-          echo "PKG_CONFIG_PATH=$PKG_CONFIG_PATH" >> "$GITHUB_ENV"
-          echo "PYTHON=$PYTHON_BIN" >> "$GITHUB_ENV"
-          echo "BREW_PREFIX=$BREW_PREFIX" >> "$GITHUB_ENV"
+          command -v python3
+          command -v qmake
+          command -v pkg-config
+          command -v cmake
+          command -v meson
+          command -v ninja
+          command -v ccache
+          command -v gst-inspect-1.0
 
-          gst-inspect-1.0 --version
+          python3 --version
+          qmake --version
+          qmake -query
           pkg-config --version
+          cmake --version
           meson --version
           ninja --version
           ccache --version
+          gst-inspect-1.0 --version
+          ffmpeg -version
 
-          pkg-config --modversion gstreamer-1.0
-          pkg-config --modversion gstreamer-base-1.0
-          pkg-config --modversion gstreamer-app-1.0
-          pkg-config --modversion gstreamer-video-1.0
-          pkg-config --modversion gstreamer-audio-1.0
+          echo "========================================"
+          echo "Checking GStreamer libraries"
+          echo "========================================"
 
-          brew list --versions | sort | tee build/debug/brew-versions.txt
+          GST_LIBRARIES=(
+            gstreamer-1.0
+            gstreamer-base-1.0
+            gstreamer-app-1.0
+            gstreamer-video-1.0
+            gstreamer-audio-1.0
+          )
+
+          for library in "${GST_LIBRARIES[@]}"; do
+            echo "$library: $(pkg-config --modversion "$library")"
+          done
+
+          echo "========================================"
+          echo "Checking GStreamer decoders"
+          echo "========================================"
+
+          GST_PLUGINS=(
+            avdec_h264
+            avdec_h265
+            vp8dec
+            vp9dec
+            opusdec
+            jpegdec
+          )
+
+          for plugin in "${GST_PLUGINS[@]}"; do
+            gst-inspect-1.0 "$plugin" > "build/debug/gst-${plugin}.txt"
+            echo "SUCCESS: $plugin"
+          done
+
+          echo "========================================"
+          echo "Checking development libraries"
+          echo "========================================"
+
+          pkg-config --modversion glib-2.0
+          pkg-config --modversion gobject-2.0
+          pkg-config --modversion pixman-1
+          pkg-config --modversion openssl
+          pkg-config --modversion libusb-1.0
+          pkg-config --modversion opus
+          pkg-config --modversion libavcodec
+          pkg-config --modversion libavformat
+          pkg-config --modversion libavutil
+
+          echo "========================================"
+          echo "All Homebrew dependencies installed successfully"
+          echo "========================================"
 
       - name: Prepare Python venv
         shell: bash
