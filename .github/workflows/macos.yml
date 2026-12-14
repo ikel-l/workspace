@@ -490,3 +490,12 @@ jobs:
           echo "PKG_FILE=$PKG_FILE" >> "$GITHUB_ENV"
 
           echo "PKG verification completed successfully"
+
+
+      - name: Upload PKG artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Gorizont-VS-VDI-macOS-arm64
+          path: ${{ env.PKG_FILE }}
+          if-no-files-found: error
+          retention-days: 30
