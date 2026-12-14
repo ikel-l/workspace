@@ -96,7 +96,6 @@ jobs:
             libvorbis
             flac
             lame
-            fdk-aac
             libass
             libpng
             webp
