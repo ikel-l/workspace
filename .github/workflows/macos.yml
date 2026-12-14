@@ -459,9 +459,8 @@ jobs:
 
           ls -lh build/*.pkg | tee build/debug/pkg-list.txt
 
-          pkgutil --payload-files build/component.pkg | tee build/debug/component-payload-files.txt
-
-          rm -rf /tmp/pkg-expand
+          pkgutil --payload-files build/component.pkg \
+            | tee build/debug/component-payload-files.txt
 
           PKG_FILE="$(find build -maxdepth 1 -type f \( \
             -name 'Gorizont-VS-VDI-Client-Setup-*.pkg' -o \
@@ -470,4 +469,24 @@ jobs:
 
           if [ -z "${PKG_FILE:-}" ]; then
             echo "ERROR: final PKG not found"
-            find build -maxdep
+            find build -maxdepth 2 -type f -name '*.pkg'
+            exit 1
+          fi
+
+          echo "Final PKG: $PKG_FILE"
+
+          ls -lh "$PKG_FILE"
+
+          pkgutil --check-signature "$PKG_FILE" \
+            | tee build/debug/pkg-signature.txt || true
+
+          rm -rf /tmp/pkg-expand
+
+          pkgutil --expand-full "$PKG_FILE" /tmp/pkg-expand
+
+          find /tmp/pkg-expand -type f \
+            | tee build/debug/pkg-expanded-files.txt
+
+          echo "PKG_FILE=$PKG_FILE" >> "$GITHUB_ENV"
+
+          echo "PKG verification completed successfully"
