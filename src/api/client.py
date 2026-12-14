@@ -376,6 +376,14 @@ class ApiClient(QObject):
                 msg = QCoreApplication.translate("ApiClient", "Request timed out.")
             elif error in (QNetworkReply.NetworkError.SslHandshakeFailedError,):
                 msg = QCoreApplication.translate("ApiClient", "SSL certificate error. Check security settings.")
+            elif error in (
+                QNetworkReply.NetworkError.NetworkSessionFailedError,
+                QNetworkReply.NetworkError.TemporaryNetworkFailureError,
+                QNetworkReply.NetworkError.UnknownNetworkError,
+            ):
+                msg = QCoreApplication.translate("ApiClient", "Network is unavailable. Check your connection.")
+            elif error == QNetworkReply.NetworkError.RemoteHostClosedError:
+                msg = QCoreApplication.translate("ApiClient", "The server closed the connection.")
 
             on_error(msg, status)
             return status, None

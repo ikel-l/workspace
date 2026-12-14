@@ -557,7 +557,7 @@ class TransportExecutor(QObject):
         parent_widget: typing.Any = None,
     ) -> None:
 
-        if self.is_running:
+        if self._thread is not None:
             log.warning("Transport already running, ignoring duplicate launch")
             return
 
@@ -584,7 +584,7 @@ class TransportExecutor(QObject):
         worker.script_started.connect(self._on_script_started)
         worker.error.connect(self._on_error)
         worker.finished.connect(thread.quit)
-        worker.finished.connect(worker.deleteLater)
+        thread.finished.connect(worker.deleteLater)
         thread.finished.connect(self._on_thread_done, Qt.ConnectionType.QueuedConnection)
 
         self._thread = thread
@@ -645,15 +645,18 @@ class TransportExecutor(QObject):
     @Slot()
     def _on_thread_done(self) -> None:
         thread = self.sender()
+        if not isinstance(thread, QThread):
+            return
+        thread.wait()
         orphan = next((item for item in self._orphans if item[0] is thread), None)
         if orphan is not None:
             self._orphans.remove(orphan)
-            typing.cast(QThread, thread).deleteLater()
+            thread.deleteLater()
             return
         if thread is not self._thread:
             return
         self._thread = None
         self._worker = None
         self._current_launch = 0
-        typing.cast(QThread, thread).deleteLater()
+        thread.deleteLater()
         self.launch_finished.emit()

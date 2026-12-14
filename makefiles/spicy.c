@@ -157,6 +157,7 @@ struct _SpiceWindow {
     gboolean         overlay_hover;
     gboolean         hover_hotzone;
     gboolean         hover_bar;
+    gboolean         menu_open;
     gboolean         destroying;
 #ifdef G_OS_WIN32
     gint             win_x;
@@ -543,29 +544,110 @@ static void remove_cb(GtkContainer *container, GtkWidget *widget, void *data)
     gtk_window_resize(GTK_WINDOW(data), 1, 1);
 }
 
+static void usb_dialog_device_added(SpiceUsbDeviceManager *manager G_GNUC_UNUSED,
+                                    SpiceUsbDevice *device G_GNUC_UNUSED,
+                                    gpointer usb_device_widget)
+{
+    spicy_theme_usb_dialog_update(GTK_WIDGET(usb_device_widget));
+}
+
+typedef struct {
+    SpiceUsbDevice *device;
+    GtkWidget *row;
+} UsbDialogRowLookup;
+
+static void usb_dialog_find_row(GtkWidget *widget, gpointer data)
+{
+    UsbDialogRowLookup *lookup = data;
+
+    if (!lookup->row && g_object_get_data(G_OBJECT(widget), "usb-device") == lookup->device)
+        lookup->row = widget;
+}
+
+static void usb_dialog_device_failed(GObject *object G_GNUC_UNUSED,
+                                     SpiceUsbDevice *device,
+                                     GError *error,
+                                     gpointer usb_device_widget)
+{
+    UsbDialogRowLookup lookup = { device, NULL };
+    const gchar *message, *reason;
+
+    if (!error || (error->domain == G_IO_ERROR && error->code == G_IO_ERROR_CANCELLED))
+        return;
+
+    gtk_container_foreach(GTK_CONTAINER(usb_device_widget), usb_dialog_find_row, &lookup);
+    if (!lookup.row)
+        return;
+
+    message = error->message;
+    reason = g_str_has_prefix(message, "Could not redirect ") ? strstr(message, ": ") : NULL;
+    reason = reason ? reason + 2 : message;
+
+    g_object_set_data_full(G_OBJECT(lookup.row), SPICY_USB_ROW_ERROR_KEY,
+                           g_strdup(reason), g_free);
+    spicy_theme_usb_dialog_update(GTK_WIDGET(usb_device_widget));
+}
+
+static SpicyUsbRowState usb_dialog_row_state(GtkWidget *row, gchar **status, gpointer data)
+{
+    SpiceUsbDeviceManager *manager = data;
+    SpiceUsbDevice *device = g_object_get_data(G_OBJECT(row), "usb-device");
+    const gchar *error = g_object_get_data(G_OBJECT(row), SPICY_USB_ROW_ERROR_KEY);
+    GError *err = NULL;
+
+    if (!device || !manager)
+        return SPICY_USB_ROW_IDLE;
+
+    if (gtk_toggle_button_get_active(GTK_TOGGLE_BUTTON(row))) {
+        if (spice_usb_device_manager_is_device_connected(manager, device)) {
+            *status = g_strdup(_("Connected"));
+            return SPICY_USB_ROW_CONNECTED;
+        }
+        *status = g_strdup(_("Connecting…"));
+        return SPICY_USB_ROW_CONNECTING;
+    }
+
+    if (error) {
+        *status = g_strdup(error);
+        return SPICY_USB_ROW_ERROR;
+    }
+
+    if (!gtk_widget_get_sensitive(row) && !spice_usb_device_manager_is_redirecting(manager)) {
+        if (!spice_usb_device_manager_can_redirect_device(manager, device, &err)) {
+            *status = g_strdup(err && err->message ? err->message : _("Unavailable"));
+            g_clear_error(&err);
+            return SPICY_USB_ROW_UNAVAILABLE;
+        }
+        g_clear_error(&err);
+    }
+
+    return SPICY_USB_ROW_IDLE;
+}
+
 static void menu_cb_select_usb_devices(GtkAction *action, void *data)
 {
-    GtkWidget *dialog, *area, *usb_device_widget;
+    GtkWidget *dialog, *usb_device_widget;
+    SpiceUsbDeviceManager *manager;
     SpiceWindow *win = data;
-
-    /* Create the widgets */
-    dialog = gtk_dialog_new_with_buttons(
-                    "Select USB devices for redirection",
-                    GTK_WINDOW(win->toplevel),
-                    GTK_DIALOG_MODAL | GTK_DIALOG_DESTROY_WITH_PARENT,
-                    "_Close", GTK_RESPONSE_ACCEPT,
-                    NULL);
-    gtk_dialog_set_default_response(GTK_DIALOG(dialog), GTK_RESPONSE_ACCEPT);
-    gtk_container_set_border_width(GTK_CONTAINER(dialog), 12);
-    gtk_box_set_spacing(GTK_BOX(gtk_bin_get_child(GTK_BIN(dialog))), 12);
-
-    area = gtk_dialog_get_content_area(GTK_DIALOG(dialog));
 
     usb_device_widget = spice_usb_device_widget_new(win->conn->session,
                                                     NULL); /* default format */
     g_signal_connect(usb_device_widget, "connect-failed",
-                     G_CALLBACK(usb_connect_failed), NULL);
-    gtk_box_pack_start(GTK_BOX(area), usb_device_widget, TRUE, TRUE, 0);
+                     G_CALLBACK(usb_dialog_device_failed), usb_device_widget);
+
+    dialog = spicy_theme_usb_dialog_new(GTK_WINDOW(win->toplevel), usb_device_widget,
+                                        _("USB devices"), _("_Close"));
+    spicy_theme_usb_dialog_set_empty_text(dialog, _("No USB devices detected"),
+                                          _("Plug a USB device into this computer and it will appear here"));
+
+    manager = spice_usb_device_manager_get(win->conn->session, NULL);
+    if (manager) {
+        spicy_theme_usb_dialog_set_state_func(dialog, usb_dialog_row_state, manager);
+        g_signal_connect_object(manager, "device-added",
+                                G_CALLBACK(usb_dialog_device_added), usb_device_widget, 0);
+        g_signal_connect_object(manager, "device-error",
+                                G_CALLBACK(usb_dialog_device_failed), usb_device_widget, 0);
+    }
 
     /* This shrinks the dialog when USB devices are unplugged */
     g_signal_connect(usb_device_widget, "remove",
@@ -639,7 +721,7 @@ static void menu_cb_statusbar(GtkToggleAction *action, gpointer data)
     gboolean state = gtk_toggle_action_get_active(action);
 
     gtk_widget_set_visible(win->statusbar, state);
-    g_key_file_set_boolean(keyfile, "ui", "statusbar", state);
+    g_key_file_set_boolean(keyfile, "ui", "show-statusbar", state);
 }
 
 static void menu_cb_about(GtkAction *action, void *data)
@@ -777,8 +859,7 @@ static gboolean fs_overlay_hide_cb(gpointer user_data)
     if (win->destroying || !win->fullscreen)
         return G_SOURCE_REMOVE;
 
-    /* Do not hide while hovering the bar */
-    if (win->overlay_hover)
+    if (win->overlay_hover || win->menu_open)
         return G_SOURCE_REMOVE;
 
     if (win->top_revealer && GTK_IS_WIDGET(win->top_revealer))
@@ -948,6 +1029,7 @@ static gchar *strip_mnemonic_underscore(const gchar *label)
 }
 
 typedef struct {
+    SpiceWindow *win;
     GtkWidget *menu; /* GtkMenu */
     GtkWidget *button;
 } FsOverlayMenuBtn;
@@ -961,6 +1043,12 @@ static void fs_overlay_menu_deactivate(GtkMenuShell *menu G_GNUC_UNUSED, gpointe
     spicy_theme_style_menu(d->menu, FALSE);
     if (d->button)
         gtk_style_context_remove_class(gtk_widget_get_style_context(d->button), "gvs-open");
+    
+    if (d->win && !d->win->destroying) {
+        d->win->menu_open = FALSE;
+        if (d->win->fullscreen && !d->win->overlay_hover)
+            fs_overlay_schedule_hide(d->win);
+    }
 }
 
 static void fs_overlay_menu_button_free(gpointer data, GClosure *closure G_GNUC_UNUSED)
@@ -986,6 +1074,11 @@ static void fs_overlay_menu_button_clicked(GtkButton *btn, gpointer user_data)
 
     spicy_theme_style_menu(d->menu, TRUE);
     gtk_style_context_add_class(gtk_widget_get_style_context(GTK_WIDGET(btn)), "gvs-open");
+
+    if (d->win) {
+        d->win->menu_open = TRUE;
+        fs_overlay_cancel_hide(d->win);
+    }
 
 #if GTK_CHECK_VERSION(3, 22, 0)
     gtk_menu_popup_at_widget(GTK_MENU(d->menu), GTK_WIDGET(btn),
@@ -1025,6 +1118,7 @@ static GtkWidget *fs_overlay_menu_button_new(SpiceWindow *win,
                                             FALSE, TRUE);
 
     FsOverlayMenuBtn *d = g_new0(FsOverlayMenuBtn, 1);
+    d->win = win;
     d->menu = submenu;
     d->button = btn;
     g_object_add_weak_pointer(G_OBJECT(d->menu), (gpointer *)&d->menu);
@@ -1039,6 +1133,71 @@ static GtkWidget *fs_overlay_menu_button_new(SpiceWindow *win,
         g_free(label);
 
     return btn;
+}
+
+static void window_bar_action_clicked(GtkButton *btn G_GNUC_UNUSED, gpointer user_data)
+{
+    gtk_action_activate(GTK_ACTION(user_data));
+}
+
+static GtkWidget *window_bar_action_button_new(SpiceWindow *win, const gchar *action_name,
+                                               SpicyIcon icon, const gchar *label)
+{
+    GtkAction *act = gtk_action_group_get_action(win->ag, action_name);
+    GtkWidget *btn;
+
+    if (!act)
+        return NULL;
+
+    btn = spicy_theme_button_new(icon, label, FALSE, FALSE);
+    g_object_bind_property(act, "sensitive", btn, "sensitive", G_BINDING_SYNC_CREATE);
+    spice_g_signal_connect_object(btn, "clicked", G_CALLBACK(window_bar_action_clicked), act, 0);
+    return btn;
+}
+
+static GtkWidget *window_bar_build(SpiceWindow *win)
+{
+    GtkWidget *bar, *actions, *btn;
+
+    bar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
+    spicy_theme_style_topbar(bar);
+
+    btn = fs_overlay_menu_button_new(win, "/MainMenu/OptionMenu", "OptionMenu", _("Options"),
+                                     SPICY_ICON_OPTIONS);
+    if (btn)
+        gtk_box_pack_start(GTK_BOX(bar), btn, FALSE, FALSE, 0);
+
+    btn = fs_overlay_menu_button_new(win, "/MainMenu/ViewMenu", "ViewMenu", _("View"),
+                                     SPICY_ICON_VIEW);
+    if (btn)
+        gtk_box_pack_start(GTK_BOX(bar), btn, FALSE, FALSE, 0);
+
+    btn = fs_overlay_menu_button_new(win, "/MainMenu/InputMenu", "InputMenu", _("Input"),
+                                     SPICY_ICON_INPUT);
+    if (btn)
+        gtk_box_pack_start(GTK_BOX(bar), btn, FALSE, FALSE, 0);
+
+    actions = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 4);
+    gtk_box_pack_end(GTK_BOX(bar), actions, FALSE, FALSE, 0);
+
+    btn = window_bar_action_button_new(win, "SelectUsbDevices", SPICY_ICON_USB, _("USB devices"));
+    if (btn)
+        gtk_box_pack_start(GTK_BOX(actions), btn, FALSE, FALSE, 0);
+
+    btn = window_bar_action_button_new(win, "ResizeTo", SPICY_ICON_RESIZE, _("Display size"));
+    if (btn)
+        gtk_box_pack_start(GTK_BOX(actions), btn, FALSE, FALSE, 0);
+
+    gtk_box_pack_start(GTK_BOX(actions), spicy_theme_separator_new(), FALSE, FALSE, 0);
+
+    btn = window_bar_action_button_new(win, "Fullscreen", SPICY_ICON_FULLSCREEN, _("Full screen"));
+    if (btn) {
+        gtk_style_context_add_class(gtk_widget_get_style_context(btn), "gvs-accent");
+        gtk_box_pack_start(GTK_BOX(actions), btn, FALSE, FALSE, 0);
+    }
+
+    win->toolbar = actions;
+    return bar;
 }
 
 
@@ -1073,7 +1232,8 @@ static void fs_overlay_build(SpiceWindow *win)
     g_signal_connect(btn, "clicked", G_CALLBACK(fs_overlay_btn_disconnect_clicked), win);
     gtk_box_pack_start(GTK_BOX(bar_box), btn, FALSE, FALSE, 0);
 
-    btn = spicy_theme_button_new(SPICY_ICON_EXIT_FULLSCREEN, _("Exit Fullscreen"), TRUE, FALSE);
+    btn = spicy_theme_button_new(SPICY_ICON_EXIT_FULLSCREEN, _("Exit Fullscreen"), FALSE, FALSE);
+    gtk_style_context_add_class(gtk_widget_get_style_context(btn), "gvs-warning");
     g_signal_connect(btn, "clicked", G_CALLBACK(fs_overlay_btn_exit_fullscreen_clicked), win);
     gtk_box_pack_start(GTK_BOX(bar_box), btn, FALSE, FALSE, 0);
 
@@ -1168,51 +1328,108 @@ static void keyboard_grab_cb(GtkWidget *widget, gint grabbed, gpointer data)
     }
 }
 
+typedef struct {
+    GtkWidget *width;
+    GtkWidget *height;
+} ResizePreset;
+
+static void resize_preset_clicked(GtkButton *btn, gpointer user_data)
+{
+    ResizePreset *p = user_data;
+
+    gtk_spin_button_set_value(GTK_SPIN_BUTTON(p->width),
+        GPOINTER_TO_INT(g_object_get_data(G_OBJECT(btn), "spicy-width")));
+    gtk_spin_button_set_value(GTK_SPIN_BUTTON(p->height),
+        GPOINTER_TO_INT(g_object_get_data(G_OBJECT(btn), "spicy-height")));
+}
+
+static GtkWidget *resize_spin_new(gint value)
+{
+    GtkWidget *spin = gtk_spin_button_new_with_range(0, G_MAXINT, 10);
+
+    gtk_spin_button_set_value(GTK_SPIN_BUTTON(spin), value);
+    gtk_spin_button_set_numeric(GTK_SPIN_BUTTON(spin), TRUE);
+    gtk_entry_set_activates_default(GTK_ENTRY(spin), TRUE);
+    gtk_entry_set_width_chars(GTK_ENTRY(spin), 7);
+    gtk_widget_set_hexpand(spin, TRUE);
+    return spin;
+}
+
+static void resize_grid_attach(GtkGrid *grid, const gchar *label, GtkWidget *spin,
+                               gint column, gint row)
+{
+    GtkWidget *title = spicy_theme_field_label_new(label);
+
+    if (row > 0)
+        gtk_widget_set_margin_top(title, 6);
+    gtk_grid_attach(grid, title, column, row, 1, 1);
+    gtk_grid_attach(grid, spin, column, row + 1, 1, 1);
+}
+
 static void menu_cb_resize_to(GtkAction *action G_GNUC_UNUSED,
                               gpointer data)
 {
+    static const gint presets[][2] = {
+        { 1280, 720 }, { 1366, 768 }, { 1600, 900 }, { 1920, 1080 },
+    };
     SpiceWindow *win = data;
-    GtkWidget *dialog;
+    GtkWidget *dialog, *body, *chips;
     GtkWidget *spin_width, *spin_height, *spin_x, *spin_y;
     GtkGrid *grid;
+    ResizePreset preset;
     gint width, height;
-    dialog = gtk_dialog_new_with_buttons("Resize guest to",
-                                         GTK_WINDOW(win->toplevel),
-                                         GTK_DIALOG_DESTROY_WITH_PARENT,
-                                         "_Apply",
-                                         GTK_RESPONSE_APPLY,
-                                         "_Cancel",
-                                         GTK_RESPONSE_CANCEL,
-                                         NULL);
-
-    spin_width = gtk_spin_button_new_with_range(0, G_MAXINT, 10);
-    spin_height = gtk_spin_button_new_with_range(0, G_MAXINT, 10);
-    spin_x = gtk_spin_button_new_with_range(0, G_MAXINT, 10);
-    spin_y = gtk_spin_button_new_with_range(0, G_MAXINT, 10);
+    guint i;
 
     gtk_widget_get_preferred_width(win->spice, NULL, &width);
     gtk_widget_get_preferred_height(win->spice, NULL, &height);
     width *= gtk_widget_get_scale_factor(win->spice);
     height *= gtk_widget_get_scale_factor(win->spice);
 
-    gtk_spin_button_set_value(GTK_SPIN_BUTTON(spin_width), width);
-    gtk_spin_button_set_value(GTK_SPIN_BUTTON(spin_height), height);
+    dialog = spicy_theme_form_dialog_new(GTK_WINDOW(win->toplevel), SPICY_ICON_RESIZE,
+                                         _("Resize the guest display"),
+                                         _("Size and position of the display in pixels"),
+                                         400, &body);
+
+    spin_width = resize_spin_new(width);
+    spin_height = resize_spin_new(height);
+    spin_x = resize_spin_new(0);
+    spin_y = resize_spin_new(0);
 
     grid = GTK_GRID(gtk_grid_new());
-    gtk_container_add(GTK_CONTAINER(gtk_dialog_get_content_area(GTK_DIALOG(dialog))),
-                      GTK_WIDGET(grid));
-    gtk_grid_attach(grid, gtk_label_new("Resize the guest display:"), 0, 0, 2, 1);
-    gtk_grid_attach(grid, gtk_label_new("width:"), 0, 2, 1, 1);
-    gtk_grid_attach(grid, spin_width, 1, 2, 1, 1);
-    gtk_grid_attach(grid, gtk_label_new("height:"), 0, 3, 1, 1);
-    gtk_grid_attach(grid, spin_height, 1, 3, 1, 1);
-    gtk_grid_attach(grid, gtk_label_new("x:"), 0, 4, 1, 1);
-    gtk_grid_attach(grid, spin_x, 1, 4, 1, 1);
-    gtk_grid_attach(grid, gtk_label_new("y:"), 0, 5, 1, 1);
-    gtk_grid_attach(grid, spin_y, 1, 5, 1, 1);
+    gtk_grid_set_column_spacing(grid, 12);
+    gtk_grid_set_row_spacing(grid, 6);
+    gtk_grid_set_column_homogeneous(grid, TRUE);
+    resize_grid_attach(grid, _("Width"), spin_width, 0, 0);
+    resize_grid_attach(grid, _("Height"), spin_height, 1, 0);
+    resize_grid_attach(grid, _("X offset"), spin_x, 0, 2);
+    resize_grid_attach(grid, _("Y offset"), spin_y, 1, 2);
+    gtk_box_pack_start(GTK_BOX(body), GTK_WIDGET(grid), FALSE, FALSE, 0);
+
+    preset.width = spin_width;
+    preset.height = spin_height;
+    chips = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    for (i = 0; i < G_N_ELEMENTS(presets); i++) {
+        gchar *text = g_strdup_printf("%d \u00d7 %d", presets[i][0], presets[i][1]);
+        GtkWidget *chip = spicy_theme_chip_new(text);
+
+        g_free(text);
+        g_object_set_data(G_OBJECT(chip), "spicy-width", GINT_TO_POINTER(presets[i][0]));
+        g_object_set_data(G_OBJECT(chip), "spicy-height", GINT_TO_POINTER(presets[i][1]));
+        g_signal_connect(chip, "clicked", G_CALLBACK(resize_preset_clicked), &preset);
+        gtk_box_pack_start(GTK_BOX(chips), chip, FALSE, FALSE, 0);
+    }
+    gtk_box_pack_start(GTK_BOX(body), chips, FALSE, FALSE, 0);
+
+    spicy_theme_dialog_add_button(dialog, _("_Cancel"), GTK_RESPONSE_CANCEL, FALSE);
+    spicy_theme_dialog_add_button(dialog, _("_Apply"), GTK_RESPONSE_APPLY, TRUE);
 
     gtk_widget_show_all(dialog);
+    gtk_widget_grab_focus(spin_width);
     if (gtk_dialog_run(GTK_DIALOG (dialog)) == GTK_RESPONSE_APPLY) {
+        gtk_spin_button_update(GTK_SPIN_BUTTON(spin_width));
+        gtk_spin_button_update(GTK_SPIN_BUTTON(spin_height));
+        gtk_spin_button_update(GTK_SPIN_BUTTON(spin_x));
+        gtk_spin_button_update(GTK_SPIN_BUTTON(spin_y));
         spice_main_channel_update_display_enabled(win->conn->main, display_id_from_channel_monitor(win->id, win->monitor_id), TRUE,
                                                   FALSE);
         spice_main_channel_update_display(
@@ -1286,7 +1503,7 @@ static void restore_configuration(SpiceWindow *win)
         gtk_widget_set_visible(win->toolbar, state);
     g_clear_error(&error);
 
-    state = g_key_file_get_boolean(keyfile, "ui", "statusbar", &error);
+    state = g_key_file_get_boolean(keyfile, "ui", "show-statusbar", &error);
     if (error == NULL)
         gtk_widget_set_visible(win->statusbar, state);
     g_clear_error(&error);
@@ -1609,7 +1826,7 @@ static SpiceWindow *create_spice_window(spice_connection *conn, SpiceChannel *ch
     SpiceWindow *win;
     GtkAction *toggle;
     gboolean state;
-    GtkWidget *vbox, *frame;
+    GtkWidget *vbox, *gtk_menubar;
     GError *err = NULL;
     int i;
     SpiceGrabSequence *seq;
@@ -1629,6 +1846,7 @@ static SpiceWindow *create_spice_window(spice_connection *conn, SpiceChannel *ch
     }
 
     gtk_window_set_title(GTK_WINDOW(win->toplevel), title);
+    spicy_theme_style_titlebar(GTK_WINDOW(win->toplevel));
     g_signal_connect(G_OBJECT(win->toplevel), "window-state-event",
                      G_CALLBACK(window_state_cb), win);
     g_signal_connect(G_OBJECT(win->toplevel), "delete-event",
@@ -1680,9 +1898,7 @@ if (!gtk_ui_manager_add_ui_from_string(win->ui, ui_xml, -1, &err)) {
     exit(1);
 }
 
-
-win->menubar = gtk_ui_manager_get_widget(win->ui, "/MainMenu");
-win->toolbar = gtk_ui_manager_get_widget(win->ui, "/ToolBar");
+gtk_menubar = gtk_ui_manager_get_widget(win->ui, "/MainMenu");
 
 /* Выбрать H.264 по умолчанию и вызвать callback только если капабилити есть */
 if (spice_channel_test_capability(win->display_channel,
@@ -1733,31 +1949,30 @@ if (spice_channel_test_capability(win->display_channel,
                      G_CALLBACK(grab_keys_pressed_cb), win);
 
     /* status line */
-    win->statusbar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 1);
+    win->statusbar = gtk_box_new(GTK_ORIENTATION_HORIZONTAL, 6);
+    spicy_theme_style_statusbar(win->statusbar);
 
-    win->status = gtk_label_new("status line");
-    gtk_misc_set_alignment(GTK_MISC(win->status), 0, 0.5);
-    gtk_misc_set_padding(GTK_MISC(win->status), 3, 1);
+    win->status = gtk_label_new(NULL);
+    gtk_label_set_xalign(GTK_LABEL(win->status), 0.0);
+    gtk_label_set_ellipsize(GTK_LABEL(win->status), PANGO_ELLIPSIZE_END);
     update_status_window(win);
 
-    frame = gtk_frame_new(NULL);
-    gtk_box_pack_start(GTK_BOX(win->statusbar), frame, TRUE, TRUE, 0);
-    gtk_container_add(GTK_CONTAINER(frame), win->status);
+    gtk_box_pack_start(GTK_BOX(win->statusbar), win->status, TRUE, TRUE, 0);
 
     for (i = 0; i < STATE_MAX; i++) {
-        win->st[i] = gtk_label_new("?");
-        gtk_label_set_width_chars(GTK_LABEL(win->st[i]), 5);
-        frame = gtk_frame_new(NULL);
-        gtk_box_pack_end(GTK_BOX(win->statusbar), frame, FALSE, FALSE, 0);
-        gtk_container_add(GTK_CONTAINER(frame), win->st[i]);
+        win->st[i] = spicy_theme_badge_new();
+        gtk_box_pack_end(GTK_BOX(win->statusbar), win->st[i], FALSE, FALSE, 0);
     }
 
     /* Make a vbox and put stuff in */
-    vbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 1);
+    vbox = gtk_box_new(GTK_ORIENTATION_VERTICAL, 0);
     gtk_container_set_border_width(GTK_CONTAINER(vbox), 0);
     gtk_container_add(GTK_CONTAINER(win->toplevel), vbox);
+    gtk_widget_set_no_show_all(gtk_menubar, TRUE);
+    gtk_widget_hide(gtk_menubar);
+    gtk_box_pack_start(GTK_BOX(vbox), gtk_menubar, FALSE, FALSE, 0);
+    win->menubar = window_bar_build(win);
     gtk_box_pack_start(GTK_BOX(vbox), win->menubar, FALSE, FALSE, 0);
-    gtk_box_pack_start(GTK_BOX(vbox), win->toolbar, FALSE, FALSE, 0);
     gtk_box_pack_start(GTK_BOX(vbox), win->overlay, TRUE, TRUE, 0);
     gtk_box_pack_end(GTK_BOX(vbox), win->statusbar, FALSE, TRUE, 0);
 
@@ -1766,6 +1981,7 @@ if (spice_channel_test_capability(win->display_channel,
         gtk_window_fullscreen(GTK_WINDOW(win->toplevel));
 
     gtk_widget_show_all(vbox);
+    gtk_widget_hide(win->statusbar);
     restore_configuration(win);
 
     /* init toggle actions */
@@ -3434,23 +3650,66 @@ static GOptionEntry cmd_entries[] = {
     }
 };
 
+static gchar *usb_error_message(const gchar *message)
+{
+    static const gchar prefix[] = "Could not redirect ";
+    const gchar *reason;
+
+    if (g_str_has_prefix(message, prefix)) {
+        reason = strstr(message + strlen(prefix), ": ");
+        if (reason) {
+            gchar *device = g_strndup(message + strlen(prefix),
+                                      reason - message - strlen(prefix));
+            gchar *text = g_strdup_printf(_("Could not redirect %s: %s"), device, reason + 2);
+            g_free(device);
+            return text;
+        }
+    }
+    return g_strdup(message);
+}
+
+static GtkWindow *usb_error_parent(GObject *object)
+{
+    GtkWindow *parent = NULL;
+    GList *windows, *l;
+
+    if (object && GTK_IS_WIDGET(object)) {
+        GtkWidget *toplevel = gtk_widget_get_toplevel(GTK_WIDGET(object));
+        if (GTK_IS_WINDOW(toplevel))
+            return GTK_WINDOW(toplevel);
+    }
+
+    windows = gtk_window_list_toplevels();
+    for (l = windows; l != NULL; l = l->next) {
+        GtkWindow *window = l->data;
+        if (gtk_window_get_window_type(window) != GTK_WINDOW_TOPLEVEL ||
+            !gtk_widget_get_visible(GTK_WIDGET(window)))
+            continue;
+        if (gtk_window_is_active(window)) {
+            parent = window;
+            break;
+        }
+        if (!parent)
+            parent = window;
+    }
+    g_list_free(windows);
+    return parent;
+}
+
 static void usb_connect_failed(GObject               *object,
                                SpiceUsbDevice        *device,
                                GError                *error,
                                gpointer               data)
 {
-    GtkWidget *dialog;
 
     if (error->domain == G_IO_ERROR && error->code == G_IO_ERROR_CANCELLED)
         return;
 
-    dialog = gtk_message_dialog_new(NULL, GTK_DIALOG_MODAL, GTK_MESSAGE_ERROR,
-                                    GTK_BUTTONS_CLOSE,
-                                    _("USB redirection error"));
-    gtk_message_dialog_format_secondary_text(GTK_MESSAGE_DIALOG(dialog),
-                                             "%s", error->message);
-    gtk_dialog_run(GTK_DIALOG(dialog));
-    gtk_widget_destroy(dialog);
+    gchar *message = usb_error_message(error->message);
+
+    spicy_theme_message_run(usb_error_parent(object), _("USB redirection error"),
+                            message, _("_Close"));
+    g_free(message);
 }
 
 static void setup_terminal(gboolean reset)

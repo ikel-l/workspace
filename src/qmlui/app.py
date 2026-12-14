@@ -57,10 +57,10 @@ def create_engine(app: QApplication, settings: QSettings | None = None) -> tuple
     engine.rootContext().setContextProperty("client", controller)
     engine.rootContext().setContextProperty("prompts", prompter)
     controller.languageChanged.connect(engine.retranslate)
+    controller.start()
     engine.load(main_qml_url())
     if not engine.rootObjects():
         raise RuntimeError("QML interface failed to load")
-    controller.start()
     return engine, controller
 
 
@@ -100,6 +100,33 @@ def _choose_scene_graph_backend() -> None:
 
 
 URL_SCHEMES = ("gorizontvs://", "gorizontvss://", "gorizontvsa://")
+
+APP_USER_MODEL_ID = "GorizontVS.VDIClient"
+APP_ICON_FILES = (":/img/static/app.ico", ":/img/static/app.png")
+
+
+def _set_windows_app_user_model_id() -> None:
+    if sys.platform != "win32":
+        return
+    try:
+        import ctypes
+
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_USER_MODEL_ID)  # type: ignore[attr-defined]
+    except Exception as exc:  # noqa: BLE001
+        log.warning("Failed to set AppUserModelID: %s", exc)
+
+
+def app_icon() -> QIcon:
+    icon = QIcon()
+    for path in APP_ICON_FILES:
+        candidate = QIcon(path)
+        if candidate.isNull() or not candidate.availableSizes():
+            continue
+        for size in candidate.availableSizes():
+            icon.addPixmap(candidate.pixmap(size))
+    if icon.isNull():
+        log.warning("Application icon not found in resources: %s", ", ".join(APP_ICON_FILES))
+    return icon
 
 
 def _instance_name() -> str:
@@ -187,6 +214,7 @@ def app_icon() -> QIcon:
 def run(argv: list[str]) -> int:
     os.environ["GORIZONTVS_MULTI_INSTANCE"] = "1"
     _prepare_qt_runtime()
+    _set_windows_app_user_model_id()
     app = QApplication(argv)
     app.setApplicationName("Gorizont-VS-VDI")
     app.setApplicationVersion(APP_VERSION)
@@ -198,8 +226,7 @@ def run(argv: list[str]) -> int:
         log.info("Another instance is already running; activated it")
         return 0
     _choose_scene_graph_backend()
-    app.setWindowIcon(app_icon())
-    app.setDesktopFileName("Gorizont-VS-VDI")
+    app.setWindowIcon(QIcon(":/img/static/app.png"))
     app.setAttribute(Qt.ApplicationAttribute.AA_DontUseNativeMenuBar, True)
     load_fonts(app)
     install_signal_handlers(app)
