@@ -1,0 +1,47 @@
+name: Build goriozontvs-protocol
+run-name: ${{ gitea.actor }} building packages 
+
+on:
+  push:
+    branches:
+      - devel
+  workflow_dispatch:
+
+jobs:
+  build-packages:
+    runs-on: buildah
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Setup environment
+        run: |
+          echo "VERSION_ID=$(cat ./VERSION)" >> $GITHUB_ENV
+          echo "COMMIT_SHORT_SHA=$(git rev-parse --short ${{ github.sha }})" >> $GITHUB_ENV
+          echo "COMMIT_BRANCH=${{ github.head_ref || github.ref_name }}" >> $GITHUB_ENV
+          echo "${{ secrets.FTP_SSH_KEY }}" > ./id_ed25519_cicd
+          chmod 400 id_ed25519_cicd
+          mkdir ~/.aws
+          echo "${{ vars.AWS_CONFIG }}" > ~/.aws/config
+          echo "${{ secrets.AWS_CREDENTIALS }}" > ~/.aws/credentials
+
+
+      - name: Build inside container
+        run: |
+          mkdir -p ${PWD}/output/
+          buildah login --username ${{ secrets.HARBOR_USER }} --password ${{ secrets.HARBOR_PASSWORD }} ${{ vars.REGISTRY_URL }}
+          buildah from --name protocol --volume ${PWD}/output:/mnt/output cr.hvsi.ru/vdi/gorizontvs-protocol:build
+          buildah add protocol ./ /opt/gorizontvs-protocol
+          buildah run --workingdir /opt/gorizontvs-protocol/ protocol chmod +x  /opt/gorizontvs-protocol/scripts/build-appimage.sh
+          buildah run --workingdir /opt/gorizontvs-protocol/ protocol -- env GORIZONTVS_REQUIRE_USB=1 /opt/gorizontvs-protocol/scripts/build-appimage.sh
+          buildah run protocol -- bash -c '
+            cp /opt/gorizontvs-protocol/build/installer-release/* /mnt/output/
+          '
+          mv ${PWD}/output/GorizontVS_Protocol-6.1.0-x86_64.AppImage Gorizont-VS-Protocol_${VERSION_ID}_${COMMIT_SHORT_SHA}-x86_64.AppImage
+
+      - name: Upload via Releaser
+        run: |
+          #eval $(ssh-agent -s)
+          #ssh-add id_ed25519_cicd
+          #scp -v -i id_ed25519_cicd -o StrictHostKeyChecking=no Gorizont-VS-Protocol_${VERSION_ID}_${COMMIT_SHORT_SHA}-x86_64.AppImage ${{ secrets.SCP_PATH }}/gorizont-vs-protocol
+          aws s3 cp Gorizont-VS-Protocol_${VERSION_ID}_${COMMIT_SHORT_SHA}-x86_64.AppImage s3://releaser-core/HVDI/devel/gorizont-vs-protocol/

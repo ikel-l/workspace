@@ -1,0 +1,671 @@
+diff --git a/README.md b/README.md
+index 390f83d..082c678 100644
+--- a/README.md
++++ b/README.md
+@@ -5,6 +5,10 @@ The Qt/QML launcher interface has been removed. The SDL streaming window remains
+ because it renders the remote desktop and receives keyboard, mouse, and touch
+ input.
+ 
++On desktop platforms, `stream` shows a connection window until the SDL stream
++window opens. Click Cancel, press Esc, or close the connection window to stop
++startup.
++
+ ## Commands
+ 
+ ```bash
+@@ -126,7 +130,7 @@ the executable without an action does not open a graphical launcher.
+ 
+ ## Linux build
+ 
+-Install Qt Core/Gui/Network/SVG development packages together with SDL2,
++Install Qt Core/Gui/Network/SVG/Widgets development packages together with SDL2,
+ SDL2_ttf, OpenSSL, Opus, FFmpeg, and the desired hardware decoding libraries.
+ Qt Declarative, Qt Quick, Quick Controls, and QML runtime modules are no longer
+ required.
+diff --git a/app/app.pro b/app/app.pro
+index 1d7657f..94f9a1d 100644
+--- a/app/app.pro
++++ b/app/app.pro
+@@ -1,4 +1,4 @@
+-QT += core gui network svg
++QT += core gui network svg widgets
+ CONFIG += c++11
+ win32: CONFIG += console
+ 
+@@ -211,6 +211,7 @@ SOURCES += \
+     backend/nvaddress.cpp \
+     backend/nvapp.cpp \
+     cli/pair.cpp \
++    cli/connectionwindow.cpp \
+     main.cpp \
+     backend/computerseeker.cpp \
+     backend/identitymanager.cpp \
+@@ -243,6 +244,7 @@ SOURCES += \
+     wm.cpp
+ 
+ HEADERS += \
++    cli/connectionwindow.h \
+     backend/nvaddress.h \
+     backend/nvapp.h \
+     cli/pair.h \
+diff --git a/app/backend/nvhttp.cpp b/app/backend/nvhttp.cpp
+index 0e4136a..583e407 100644
+--- a/app/backend/nvhttp.cpp
++++ b/app/backend/nvhttp.cpp
+@@ -491,6 +491,7 @@ NvHTTP::openConnection(QUrl baseUrl,
+     // Run the request with a timeout if requested
+     QEventLoop loop;
+     connect(reply, &QNetworkReply::finished, &loop, &QEventLoop::quit);
++    connect(this, &NvHTTP::cancelPendingRequest, reply, &QNetworkReply::abort);
+     connect(QCoreApplication::instance(), &QCoreApplication::aboutToQuit, &loop, &QEventLoop::quit);
+     if (timeoutMs) {
+         QTimer::singleShot(timeoutMs, &loop, &QEventLoop::quit);
+diff --git a/app/backend/nvhttp.h b/app/backend/nvhttp.h
+index 22c7247..9b4865b 100644
+--- a/app/backend/nvhttp.h
++++ b/app/backend/nvhttp.h
+@@ -181,6 +181,10 @@ public:
+ 
+     QUrl m_BaseUrlHttp;
+     QUrl m_BaseUrlHttps;
++
++signals:
++    void cancelPendingRequest();
++
+ private:
+     void
+     handleSslErrors(QNetworkReply* reply, const QList<QSslError>& errors);
+diff --git a/app/cli/connectionwindow.cpp b/app/cli/connectionwindow.cpp
+new file mode 100644
+index 0000000..427ccc7
+--- /dev/null
++++ b/app/cli/connectionwindow.cpp
+@@ -0,0 +1,130 @@
++#include "connectionwindow.h"
++
++#include <QCloseEvent>
++#include <QElapsedTimer>
++#include <QFontDatabase>
++#include <QLabel>
++#include <QPainter>
++#include <QPushButton>
++#include <QShortcut>
++#include <QSvgRenderer>
++#include <QTimer>
++#include <QVBoxLayout>
++
++namespace {
++
++class Spinner : public QWidget
++{
++public:
++    explicit Spinner(QWidget* parent)
++        : QWidget(parent)
++    {
++        setFixedSize(40, 40);
++        m_Elapsed.start();
++        connect(&m_Timer, &QTimer::timeout, this, QOverload<>::of(&QWidget::update));
++    }
++
++protected:
++    void showEvent(QShowEvent*) override { m_Timer.start(16); }
++    void hideEvent(QHideEvent*) override { m_Timer.stop(); }
++
++    void paintEvent(QPaintEvent*) override
++    {
++        constexpr int rotationMs = 900;
++        const int angle = int(m_Elapsed.elapsed() % rotationMs) * (360 * 16) / rotationMs;
++
++        QPainter painter(this);
++        painter.setRenderHint(QPainter::Antialiasing);
++        painter.setPen(QPen(QColor("#00b4d8"), 4, Qt::SolidLine, Qt::RoundCap));
++        painter.drawArc(QRectF(rect()).adjusted(3, 3, -3, -3), 90 * 16 - angle, 162 * 16);
++    }
++
++private:
++    QTimer m_Timer;
++    QElapsedTimer m_Elapsed;
++};
++
++class BrandLogo : public QWidget
++{
++public:
++    explicit BrandLogo(QWidget* parent)
++        : QWidget(parent),
++          m_Logo(QStringLiteral(":/res/gorizontvs-logo.svg"))
++    {
++        setFixedSize(53, 56);
++    }
++
++protected:
++    void paintEvent(QPaintEvent*) override
++    {
++        QPainter painter(this);
++        painter.setRenderHint(QPainter::Antialiasing);
++        m_Logo.render(&painter);
++    }
++
++private:
++    QSvgRenderer m_Logo;
++};
++
++}
++
++ConnectionWindow::ConnectionWindow(bool russian)
++{
++    setWindowTitle(russian ? QStringLiteral("Горизонт ВС") : QStringLiteral("Gorizont VS"));
++    setObjectName(QStringLiteral("connectionWindow"));
++    resize(640, 420);
++    setMinimumSize(300, 290);
++    setStyleSheet(QStringLiteral(R"(
++        #connectionWindow { background: #0f172a; }
++        QLabel { color: #f1f5f9; }
++        QPushButton {
++            color: #f1f5f9;
++            background: #1e293b;
++            border: 1px solid #334155;
++            border-radius: 9px;
++            padding: 0 18px;
++        }
++        QPushButton:hover { background: #273449; }
++        QPushButton:focus { border-color: #2fb2d6; }
++        QPushButton:pressed { background: #1a3a4a; }
++    )"));
++
++    QFont textFont = font();
++    const int fontId = QFontDatabase::addApplicationFont(QStringLiteral(":/data/Montserrat-Medium.ttf"));
++    const QStringList families = QFontDatabase::applicationFontFamilies(fontId);
++    if (!families.isEmpty()) {
++        textFont.setFamily(families.first());
++    }
++    textFont.setPixelSize(15);
++    textFont.setWeight(QFont::Medium);
++
++    auto label = new QLabel(russian ? QStringLiteral("Подключение…")
++                                   : QStringLiteral("Connecting…"), this);
++    label->setFont(textFont);
++    auto cancel = new QPushButton(russian ? QStringLiteral("Отмена")
++                                          : QStringLiteral("Cancel"), this);
++    textFont.setWeight(QFont::DemiBold);
++    cancel->setFont(textFont);
++    cancel->setFixedHeight(44);
++    connect(cancel, &QPushButton::clicked, this, &ConnectionWindow::cancelRequested);
++    auto escape = new QShortcut(QKeySequence(Qt::Key_Escape), this);
++    connect(escape, &QShortcut::activated, this, &ConnectionWindow::cancelRequested);
++
++    auto layout = new QVBoxLayout(this);
++    layout->setSpacing(0);
++    layout->addStretch();
++    layout->addWidget(new BrandLogo(this), 0, Qt::AlignHCenter);
++    layout->addSpacing(32);
++    layout->addWidget(new Spinner(this), 0, Qt::AlignHCenter);
++    layout->addSpacing(20);
++    layout->addWidget(label, 0, Qt::AlignHCenter);
++    layout->addSpacing(26);
++    layout->addWidget(cancel, 0, Qt::AlignHCenter);
++    layout->addStretch();
++}
++
++void ConnectionWindow::closeEvent(QCloseEvent* event)
++{
++    event->ignore();
++    emit cancelRequested();
++}
+diff --git a/app/cli/connectionwindow.h b/app/cli/connectionwindow.h
+new file mode 100644
+index 0000000..3dac9a1
+--- /dev/null
++++ b/app/cli/connectionwindow.h
+@@ -0,0 +1,19 @@
++#pragma once
++
++#include <QWidget>
++
++class QCloseEvent;
++
++class ConnectionWindow : public QWidget
++{
++    Q_OBJECT
++
++public:
++    explicit ConnectionWindow(bool russian);
++
++signals:
++    void cancelRequested();
++
++protected:
++    void closeEvent(QCloseEvent* event) override;
++};
+diff --git a/app/main.cpp b/app/main.cpp
+index 1adaebc..65a47e2 100644
+--- a/app/main.cpp
++++ b/app/main.cpp
+@@ -1,6 +1,6 @@
+ #include <QDir>
+ #include <QThreadPool>
+-#include <QGuiApplication>
++#include <QApplication>
+ #include <QIcon>
+ #include <QMutex>
+ #include <QtDebug>
+@@ -12,6 +12,10 @@
+ #include <QTemporaryFile>
+ #include <QRegularExpression>
+ #include <QTimer>
++#include <QLocale>
++#include <QPointer>
++
++#include <memory>
+ 
+ // Don't let SDL hook our main function, since Qt is already
+ // doing the same thing. This needs to be before any headers
+@@ -32,6 +36,7 @@
+ #include <openssl/ssl.h>
+ #endif
+ 
++#include "cli/connectionwindow.h"
+ #include "cli/listapps.h"
+ #include "cli/quitstream.h"
+ #include "cli/startstream.h"
+@@ -570,7 +575,8 @@ int main(int argc, char *argv[])
+     SDL_SetHint(SDL_HINT_WINDOWS_DISABLE_THREAD_NAMING, "0");
+ #endif
+ 
+-    QGuiApplication app(argc, argv);
++    QApplication app(argc, argv);
++    app.setQuitOnLastWindowClosed(false);
+ 
+ #ifndef STEAM_LINK
+     // Force use of the KMSDRM backend for SDL when using Qt platform plugins
+@@ -686,6 +692,9 @@ int main(int argc, char *argv[])
+ 
+     auto preferences = StreamingPreferences::get();
+     auto manager = new ComputerManager(preferences);
++    std::unique_ptr<ConnectionWindow> connectionWindow;
++    QPointer<Session> startingSession;
++    bool streamStartCancelled = false;
+ 
+     switch (commandLineParserResult) {
+     case GlobalCommandLineParser::NormalStartRequested:
+@@ -699,6 +708,30 @@ int main(int argc, char *argv[])
+             QString host    = streamParser.getHost();
+             QString appName = streamParser.getAppName();
+             auto launcher   = new CliStartStream::Launcher(host, appName, preferences, &app);
++            const QString platform = QGuiApplication::platformName();
++            if (platform != QStringLiteral("eglfs") && platform != QStringLiteral("linuxfb") &&
++                platform != QStringLiteral("offscreen") && platform != QStringLiteral("minimal")) {
++                const bool russian = preferences->language == StreamingPreferences::LANG_RU ||
++                                     (preferences->language == StreamingPreferences::LANG_AUTO &&
++                                      QLocale::system().uiLanguages().value(0).startsWith(
++                                          QLatin1String("ru"), Qt::CaseInsensitive));
++                connectionWindow.reset(new ConnectionWindow(russian));
++                auto window = connectionWindow.get();
++                QObject::connect(&app, &QCoreApplication::aboutToQuit, window, &QWidget::hide);
++                QObject::connect(window, &ConnectionWindow::cancelRequested, &app, [&]() {
++                    if (startingSession && !startingSession->cancelConnection()) {
++                        return;
++                    }
++
++                    streamStartCancelled = true;
++                    connectionWindow->hide();
++                    qInfo() << "Stream startup cancelled";
++                    if (!startingSession) {
++                        QCoreApplication::quit();
++                    }
++                });
++                window->show();
++            }
+             QObject::connect(launcher, &CliStartStream::Launcher::searchingComputer, []() {
+                 qInfo() << "Searching for host";
+             });
+@@ -720,7 +753,12 @@ int main(int argc, char *argv[])
+                 QCoreApplication::exit(1);
+             });
+             QObject::connect(launcher, &CliStartStream::Launcher::sessionCreated,
+-                             [](const QString& launchedApp, Session* session) {
++                             &app, [&](const QString& launchedApp, Session* session) {
++                startingSession = session;
++                if (connectionWindow) {
++                    QObject::connect(session, &Session::streamWindowReady,
++                                     connectionWindow.get(), &QWidget::hide);
++                }
+                 qInfo().noquote() << "Starting" << launchedApp;
+                 QObject::connect(session, &Session::stageStarting, [](const QString& stage) {
+                     qInfo().noquote() << "Starting" << stage;
+@@ -747,7 +785,11 @@ int main(int argc, char *argv[])
+                 QObject::connect(session, &Session::readyForDeletion, session, &QObject::deleteLater);
+                 QTimer::singleShot(0, session, [session]() { session->exec(nullptr); });
+             });
+-            QTimer::singleShot(0, launcher, [launcher, manager]() { launcher->execute(manager); });
++            QTimer::singleShot(0, launcher, [&, launcher, manager]() {
++                if (!streamStartCancelled) {
++                    launcher->execute(manager);
++                }
++            });
+             break;
+         }
+     case GlobalCommandLineParser::QuitRequested:
+@@ -806,7 +848,9 @@ int main(int argc, char *argv[])
+ 
+     // A failure of a launch started by the GorizontVS client is returned as the exit code:
+     // the session ends with quit() even after an error, and nobody sees the log of this program
+-    if (LaunchDiag::exitCode() != 0) {
++    if (streamStartCancelled) {
++        err = 0;
++    } else if (LaunchDiag::exitCode() != 0) {
+         err = LaunchDiag::exitCode();
+     }
+ 
+diff --git a/app/res/gorizontvs-logo.svg b/app/res/gorizontvs-logo.svg
+new file mode 100644
+index 0000000..9149bbf
+--- /dev/null
++++ b/app/res/gorizontvs-logo.svg
+@@ -0,0 +1,10 @@
++<?xml version="1.0" encoding="utf-8"?>
++<!-- Generator: Adobe Illustrator 28.4.1, SVG Export Plug-In . SVG Version: 6.00 Build 0)  -->
++<svg version="1.1" id="Layer_1" xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" x="0px" y="0px"
++	 viewBox="0 0 47.4 50" style="enable-background:new 0 0 47.4 50;" xml:space="preserve">
++<style type="text/css">
++	.st0{fill:#037394;}
++</style>
++<path class="st0" d="M45.9,0.5l-18.2,9.7L9.4,0.5v9.6l-9-4.7v33.8l18.3,9.9l18.2-9.9v0l9-4.9L45.9,0.5L45.9,0.5z M18.7,47.1
++	L2.3,38.2V8.5l7.1,3.8v22.1l16.3,8.9L18.7,47.1z M44,33.3l-16.3,8.9l-16.4-8.9V3.6l16.4,8.7L44,3.6V33.3z"/>
++</svg>
+diff --git a/app/resources.qrc b/app/resources.qrc
+index ef04512..22bbc22 100644
+--- a/app/resources.qrc
++++ b/app/resources.qrc
+@@ -1,6 +1,7 @@
+ <RCC>
+     <qresource prefix="/">
+         <file>res/gorizontvs-protocol.svg</file>
++        <file>res/gorizontvs-logo.svg</file>
+     </qresource>
+     <qresource prefix="/data">
+         <file alias="ModeSeven.ttf">ModeSeven.ttf</file>
+diff --git a/app/streaming/session.cpp b/app/streaming/session.cpp
+index 0e2ed03..6353984 100644
+--- a/app/streaming/session.cpp
++++ b/app/streaming/session.cpp
+@@ -75,14 +75,22 @@ QSemaphore Session::s_ActiveSessionSemaphore(1);
+ 
+ void Session::clStageStarting(int stage)
+ {
+-    // We know this is called on the same thread as LiStartConnection()
+-    // which happens to be the main thread, so it's cool to interact
+-    // with the GUI in these callbacks.
++    // LiStartConnection() clears its interrupt flag before the first stage.
++    // Reapply an interrupt if cancellation raced with that reset.
++    if (s_ActiveSession->m_StartupState == StartupState::Cancelled) {
++        LiInterruptConnection();
++        return;
++    }
++
+     emit s_ActiveSession->stageStarting(QString::fromLocal8Bit(LiGetStageName(stage)));
+ }
+ 
+ void Session::clStageFailed(int stage, int errorCode)
+ {
++    if (s_ActiveSession->m_StartupState == StartupState::Cancelled) {
++        return;
++    }
++
+     // Perform the port test now, while we're on the async connection thread and not blocking the UI.
+     unsigned int portFlags = LiGetPortFlagsFromStage(stage);
+     s_ActiveSession->m_PortTestResults = LiTestClientConnectivity(CONN_TEST_SERVER, 443, portFlags);
+@@ -835,7 +843,7 @@ bool Session::initialize()
+ 
+     // Check for validation errors/warnings and emit
+     // signals for them, if appropriate
+-    bool ret = validateLaunch(testWindow);
++    bool ret = validateLaunch(testWindow) && m_StartupState != StartupState::Cancelled;
+ 
+     if (ret) {
+         // Video format is now locked in
+@@ -858,6 +866,10 @@ bool Session::initialize()
+ 
+ void Session::emitLaunchWarning(QString text)
+ {
++    if (m_StartupState == StartupState::Cancelled) {
++        return;
++    }
++
+     // Emit the warning to the UI
+     emit displayLaunchWarning(text);
+ 
+@@ -865,13 +877,13 @@ void Session::emitLaunchWarning(QString text)
+     // This wait is a little longer than the actual toast timeout (3 seconds)
+     // to allow it to transition off the screen before continuing.
+     uint32_t start = SDL_GetTicks();
+-    while (!SDL_TICKS_PASSED(SDL_GetTicks(), start + 3500)) {
++    while (!SDL_TICKS_PASSED(SDL_GetTicks(), start + 3500) &&
++           m_StartupState != StartupState::Cancelled) {
+         SDL_Delay(5);
+ 
+         if (!m_ThreadedExec) {
+             // Pump the UI loop while we wait if we're on the main thread
+-            QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+-            QCoreApplication::sendPostedEvents();
++            QCoreApplication::processEvents();
+         }
+     }
+ }
+@@ -1452,10 +1464,6 @@ public:
+ // Called in a non-main thread
+ bool Session::startConnectionAsync()
+ {
+-    // Wait 1.5 seconds before connecting to let the user
+-    // have time to read any messages present on the segue
+-    SDL_Delay(1500);
+-
+     // The UI should have ensured the old game was already quit
+     // if we decide to stream a different game.
+     Q_ASSERT(m_Computer->currentGameId == 0 ||
+@@ -1488,6 +1496,12 @@ bool Session::startConnectionAsync()
+ 
+     try {
+         NvHTTP http(m_Computer);
++        connect(this, &Session::connectionCancellationRequested,
++                &http, &NvHTTP::cancelPendingRequest, Qt::QueuedConnection);
++        if (m_StartupState == StartupState::Cancelled) {
++            return false;
++        }
++
+         http.startApp(m_Computer->currentGameId != 0 ? "resume" : "launch",
+                       m_Computer->isNvidiaServerSoftware,
+                       m_App.id, &m_StreamConfig,
+@@ -1497,10 +1511,14 @@ bool Session::startConnectionAsync()
+                       true,
+                       rtspSessionUrl);
+     } catch (const GfeHttpResponseException& e) {
+-        emit displayLaunchError(tr("Host returned error: %1").arg(e.toQString()));
++        if (m_StartupState != StartupState::Cancelled) {
++            emit displayLaunchError(tr("Host returned error: %1").arg(e.toQString()));
++        }
+         return false;
+     } catch (const QtNetworkReplyException& e) {
+-        emit displayLaunchError(e.toQString());
++        if (m_StartupState != StartupState::Cancelled) {
++            emit displayLaunchError(e.toQString());
++        }
+         return false;
+     }
+ 
+@@ -1580,6 +1598,10 @@ bool Session::startConnectionAsync()
+                                                                          false);
+     }
+ 
++    if (m_StartupState == StartupState::Cancelled) {
++        return false;
++    }
++
+     int err = LiStartConnection(&hostInfo, &m_StreamConfig, &k_ConnCallbacks,
+                                 &m_VideoCallbacks, &m_AudioCallbacks,
+                                 NULL, 0, NULL, 0);
+@@ -1638,19 +1660,19 @@ void Session::exec(QWindow* qtWindow)
+     m_ThreadedExec = WMUtils::isRunningX11() || WMUtils::isRunningWayland();
+ 
+     if (m_ThreadedExec) {
++        bool windowReady = false;
++        QObject startupEvents;
++        connect(this, &Session::streamWindowReady, &startupEvents,
++                [&windowReady]() { windowReady = true; });
++
+         // Run the streaming session on a separate thread for Linux/BSD
+         ExecThread execThread(this);
+         execThread.start();
+ 
+-        // Until the SDL streaming window is created, we should continue
+-        // to update the Qt UI to allow warning messages to display and
+-        // make sure that the Qt window can hide itself.
+-        while (!execThread.wait(10) && m_Window == nullptr) {
+-            QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+-            QCoreApplication::sendPostedEvents();
++        // Keep the Qt window responsive until the stream window takes over.
++        while (!windowReady && !execThread.wait(10)) {
++            QCoreApplication::processEvents();
+         }
+-        QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+-        QCoreApplication::sendPostedEvents();
+ 
+         // SDL is in charge now. Wait until the streaming thread exits
+         // to further update the Qt window.
+@@ -1662,6 +1684,18 @@ void Session::exec(QWindow* qtWindow)
+     }
+ }
+ 
++bool Session::cancelConnection()
++{
++    auto expected = StartupState::Connecting;
++    if (!m_StartupState.compare_exchange_strong(expected, StartupState::Cancelled)) {
++        return false;
++    }
++
++    emit connectionCancellationRequested();
++    LiInterruptConnection();
++    return true;
++}
++
+ void Session::execInternal()
+ {
+     // Tells the GorizontVS client, when it asked for that, whether the user works with the
+@@ -1696,7 +1730,7 @@ void Session::execInternal()
+     //
+     // NB: This initializes the SDL video subsystem, so it must be
+     // called on the main thread.
+-    if (!initialize()) {
++    if (m_StartupState == StartupState::Cancelled || !initialize()) {
+         emit sessionFinished(0);
+         emit readyForDeletion();
+         return;
+@@ -1716,14 +1750,12 @@ void Session::execInternal()
+         // Kick off the async connection thread while we sit here and pump the event loop
+         asyncConnThread.start();
+         while (!asyncConnThread.wait(10)) {
+-            QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+-            QCoreApplication::sendPostedEvents();
++            QCoreApplication::processEvents();
+         }
+ 
+         // Pump the event loop one last time to ensure we pick up any events from
+         // the thread that happened while it was in the final successful QThread::wait().
+-        QCoreApplication::processEvents(QEventLoop::ExcludeUserInputEvents);
+-        QCoreApplication::sendPostedEvents();
++        QCoreApplication::processEvents();
+     }
+     else {
+         // We're already in a separate thread so run the connection operations
+@@ -1733,7 +1765,7 @@ void Session::execInternal()
+     }
+ 
+     // If the connection failed, clean up and abort the connection.
+-    if (!m_AsyncConnectionSuccess) {
++    if (!m_AsyncConnectionSuccess || m_StartupState == StartupState::Cancelled) {
+         delete m_InputHandler;
+         m_InputHandler = nullptr;
+         SDL_QuitSubSystem(SDL_INIT_VIDEO);
+@@ -1810,13 +1842,20 @@ void Session::execInternal()
+             SDL_LogError(SDL_LOG_CATEGORY_APPLICATION,
+                          "SDL_CreateWindow() failed: %s",
+                          SDL_GetError());
++        }
++    }
+ 
+-            delete m_InputHandler;
+-            m_InputHandler = nullptr;
+-            SDL_QuitSubSystem(SDL_INIT_VIDEO);
+-            QThreadPool::globalInstance()->start(new DeferredSessionCleanupTask(this));
+-            return;
++    auto expected = StartupState::Connecting;
++    if (!m_Window || !m_StartupState.compare_exchange_strong(expected, StartupState::WindowReady)) {
++        if (m_Window) {
++            SDL_DestroyWindow(m_Window);
++            m_Window = nullptr;
+         }
++        delete m_InputHandler;
++        m_InputHandler = nullptr;
++        SDL_QuitSubSystem(SDL_INIT_VIDEO);
++        QThreadPool::globalInstance()->start(new DeferredSessionCleanupTask(this));
++        return;
+     }
+ 
+     // HACK: Remove once proper Dark Mode support lands in SDL
+@@ -1883,6 +1922,8 @@ void Session::execInternal()
+         SDL_SetWindowFullscreen(m_Window, m_FullScreenFlag);
+     }
+ 
++    emit streamWindowReady();
++
+     bool needsFirstEnterCapture = false;
+     bool needsPostDecoderCreationCapture = false;
+ 
+diff --git a/app/streaming/session.h b/app/streaming/session.h
+index 334756b..a859822 100644
+--- a/app/streaming/session.h
++++ b/app/streaming/session.h
+@@ -3,6 +3,8 @@
+ #include <QSemaphore>
+ #include <QWindow>
+ 
++#include <atomic>
++
+ #include <Limelight.h>
+ #include <opus_multistream.h>
+ #include "settings/streamingpreferences.h"
+@@ -110,6 +112,7 @@ public:
+     virtual ~Session() {};
+ 
+     Q_INVOKABLE void exec(QWindow* qtWindow);
++    bool cancelConnection();
+ 
+     static
+     void getDecoderInfo(SDL_Window* window,
+@@ -141,6 +144,10 @@ signals:
+ 
+     void connectionStarted();
+ 
++    void connectionCancellationRequested();
++
++    void streamWindowReady();
++
+     void displayLaunchError(QString text);
+ 
+     void displayLaunchWarning(QString text);
+@@ -153,6 +160,8 @@ signals:
+     void readyForDeletion();
+ 
+ private:
++    enum class StartupState { Connecting, Cancelled, WindowReady };
++
+     void execInternal();
+ 
+     bool initialize();
+@@ -257,6 +266,7 @@ private:
+     int m_FlushingWindowEventsRef;
+ 
+     bool m_AsyncConnectionSuccess;
++    std::atomic<StartupState> m_StartupState{StartupState::Connecting};
+     int m_PortTestResults;
+ 
+     int m_ActiveVideoFormat;

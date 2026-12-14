@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=GorizontVS Protocol
+Comment=GorizontVS streaming client
+Exec=gorizontvs-protocol
+Icon=gorizontvs-protocol
+Terminal=true
+Categories=Network;Utility;

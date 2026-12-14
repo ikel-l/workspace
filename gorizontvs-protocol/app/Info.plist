@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>CFBundleExecutable</key>
+	<string>gorizontvs-protocol</string>
+	<key>CFBundleGetInfoString</key>
+	<string>Stream games and other applications from another PC</string>
+	<key>CFBundleIconFile</key>
+	<string>gorizontvs-protocol</string>
+	<key>CFBundleIdentifier</key>
+	<string>ru.gorizont.gorizontvs-protocol</string>
+	<key>NSHighResolutionCapable</key>
+	<true/>
+	<key>CFBundlePackageType</key>
+	<string>APPL</string>
+	<key>CFBundleSignature</key>
+	<string>????</string>
+	<key>LSMinimumSystemVersion</key>
+	<string>11.0.0</string>
+	<key>NSPrincipalClass</key>
+	<string>NSApplication</string>
+	<key>NSSupportsAutomaticGraphicsSwitching</key>
+	<true/>
+	<key>GCSupportedGameControllers</key>
+	<array>
+		<dict>
+			<key>ProfileName</key>
+			<string>ExtendedGamepad</string>
+		</dict>
+	</array>
+	<key>GCSupportsControllerUserInteraction</key>
+	<true/>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsArbitraryLoads</key>
+		<true/>
+	</dict>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>gorizontvs-protocol uses the local network to connect to a streaming host.</string>
+	<key>NSCameraUsageDescription</key>
+	<string>gorizontvs-protocol sends the picture of the camera to the remote desktop when you switch the camera on.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>gorizontvs-protocol sends the sound of the microphone to the remote desktop when you switch the microphone on.</string>
+	<key>CFBundleVersion</key>
+	<string>VERSION</string>
+	<key>CFBundleShortVersionString</key>
+	<string>VERSION</string>
+	<key>CFBundleDisplayName</key>
+	<string>gorizontvs-protocol</string>
+</dict>
+</plist>

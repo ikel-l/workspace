@@ -1,0 +1,101 @@
+name: Build macOS PKG
+
+on:
+  push:
+    branches:
+      - 2.0.0
+  workflow_dispatch:
+
+env:
+  APP_NAME: gorizontvs-protocol
+  APP_BUNDLE: gorizontvs-protocol.app
+  APP_VERSION: "2.0.0"
+  PKG_IDENTIFIER: ru.gorizont.vdi
+  MACOSX_DEPLOYMENT_TARGET: "14.0"
+
+  HOMEBREW_NO_AUTO_UPDATE: "1"
+  HOMEBREW_NO_INSTALL_CLEANUP: "1"
+  HOMEBREW_NO_ANALYTICS: "1"
+
+jobs:
+  build-pkg:
+    name: Build macOS 15+ PKG with SPICE
+    runs-on: macos-15
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Runner info
+        shell: bash
+        run: |
+          set -euxo pipefail
+
+          mkdir -p build/debug
+
+          sw_vers | tee build/debug/sw_vers.txt
+          uname -a | tee build/debug/uname.txt
+          arch | tee build/debug/arch.txt
+
+          which bash | tee build/debug/which-bash.txt
+          which pkgbuild | tee build/debug/which-pkgbuild.txt
+          which productbuild | tee build/debug/which-productbuild.txt
+          which codesign | tee build/debug/which-codesign.txt
+          which install_name_tool | tee build/debug/which-install-name-tool.txt
+          which otool | tee build/debug/which-otool.txt
+
+          git rev-parse HEAD | tee build/debug/git-head.txt
+          git status --short | tee build/debug/git-status.txt
+
+      - name: Install Homebrew dependencies
+        shell: bash
+        run: |
+          set -euxo pipefail
+
+          brew install \
+            gstreamer \
+            ccache \
+            pixman \
+            gdk-pixbuf \
+            librsvg \
+            adwaita-icon-theme \
+            hicolor-icon-theme \
+            meson \
+            ninja \
+            opus \
+            jpeg-turbo \
+            openssl@3 \
+            libusb \
+            gettext \
+            pkg-config \
+            ffmpeg \
+            x264 \
+            x265 \
+            dav1d \
+            libvpx \
+            svt-av1 \
+            libvorbis \
+            xz 
+
+          echo "/opt/homebrew/bin" >> "$GITHUB_PATH"
+          echo "/opt/homebrew/sbin" >> "$GITHUB_PATH"
+
+          mkdir -p build/debug
+
+          /opt/homebrew/bin/python3 --version
+
+          /opt/homebrew/bin/python3 -m pip install --break-system-packages pyparsing || \
+          /opt/homebrew/bin/python3 -m pip install --user pyparsing
+
+          /opt/homebrew/bin/python3 -c "import pyparsing; print('system pyparsing OK')"
+
+          brew list --versions | sort | tee build/debug/brew-versions.txt
+
+      - name: build DMG protocol
+        shell: bash
+        run: | 
+          cd gorizontvs-protocol
+          chmod +x  scripts/build-appimage.sh
+          ./scripts/build-appimage.sh
+

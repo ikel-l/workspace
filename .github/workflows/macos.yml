@@ -53,14 +53,14 @@ jobs:
         run: |
           set -euxo pipefail
 
+          trap 'rc=$?; echo "ERROR: line $LINENO: $BASH_COMMAND (exit $rc)" >&2' ERR
+
+          mkdir -p build/debug
+
           brew install \
             python@3.11 \
             krb5 \
             gstreamer \
-            gst-plugins-base \
-            gst-plugins-good \
-            gst-plugins-bad \
-            gst-libav \
             ccache \
             glib \
             pixman \
@@ -77,7 +77,7 @@ jobs:
             libusb \
             gettext \
             cyrus-sasl \
-            pkg-config \
+            pkgconf \
             ffmpeg \
             x264 \
             x265 \
@@ -97,19 +97,43 @@ jobs:
             xz \
             mpdecimal \
             expat \
-            graphene
+            graphene \
+            2>&1 | tee build/debug/brew-install.log
 
-          echo "/opt/homebrew/bin" >> "$GITHUB_PATH"
-          echo "/opt/homebrew/sbin" >> "$GITHUB_PATH"
+          BREW_PREFIX="$(brew --prefix)"
+          PYTHON_PREFIX="$(brew --prefix python@3.11)"
+          PYTHON_BIN="$PYTHON_PREFIX/bin/python3.11"
 
-          mkdir -p build/debug
+          export PATH="$PYTHON_PREFIX/libexec/bin:$BREW_PREFIX/bin:$BREW_PREFIX/sbin:$PATH"
 
-          /opt/homebrew/bin/python3 --version
+          echo "$BREW_PREFIX/bin" >> "$GITHUB_PATH"
+          echo "$BREW_PREFIX/sbin" >> "$GITHUB_PATH"
+          echo "$PYTHON_PREFIX/libexec/bin" >> "$GITHUB_PATH"
 
-          /opt/homebrew/bin/python3 -m pip install --break-system-packages pyparsing || \
-          /opt/homebrew/bin/python3 -m pip install --user pyparsing
+          "$PYTHON_BIN" --version
+          "$PYTHON_BIN" -m pip --version
 
-          /opt/homebrew/bin/python3 -c "import pyparsing; print('system pyparsing OK')"
+          "$PYTHON_BIN" -m pip install pyparsing
+
+          "$PYTHON_BIN" -c "import pyparsing; print('pyparsing OK:', pyparsing.__version__)"
+
+          export PKG_CONFIG_PATH="$BREW_PREFIX/lib/pkgconfig:$BREW_PREFIX/share/pkgconfig:$BREW_PREFIX/opt/krb5/lib/pkgconfig:$BREW_PREFIX/opt/openssl@3/lib/pkgconfig:$BREW_PREFIX/opt/cyrus-sasl/lib/pkgconfig:$BREW_PREFIX/opt/expat/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+
+          echo "PKG_CONFIG_PATH=$PKG_CONFIG_PATH" >> "$GITHUB_ENV"
+          echo "PYTHON=$PYTHON_BIN" >> "$GITHUB_ENV"
+          echo "BREW_PREFIX=$BREW_PREFIX" >> "$GITHUB_ENV"
+
+          gst-inspect-1.0 --version
+          pkg-config --version
+          meson --version
+          ninja --version
+          ccache --version
+
+          pkg-config --modversion gstreamer-1.0
+          pkg-config --modversion gstreamer-base-1.0
+          pkg-config --modversion gstreamer-app-1.0
+          pkg-config --modversion gstreamer-video-1.0
+          pkg-config --modversion gstreamer-audio-1.0
 
           brew list --versions | sort | tee build/debug/brew-versions.txt
 

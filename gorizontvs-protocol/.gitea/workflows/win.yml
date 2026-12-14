@@ -1,0 +1,235 @@
+name: Build gorizontvs-protocol for Windows
+
+run-name: ${{ gitea.actor }} building gorizontvs-protocol for Windows
+
+on:
+  push:
+    branches:
+      - devel
+
+jobs:
+  build-windows:
+    runs-on: windows
+
+    env:
+      QT_BIN: 'C:\Qt\6.8.3\msvc2022_64\bin'
+      7Z_BIN: 'C:\Program Files\7-Zip'
+      BUILD_CONFIG: release
+      GORIZONTVS_REQUIRE_USB: '1'
+      S3_ROOT: s3://releaser-core/HVDI/devel/gorizont-vs-protocol/windows
+      AWS_CONFIG_CONTENT: ${{ vars.AWS_CONFIG }}
+      AWS_CREDENTIALS_CONTENT: ${{ secrets.AWS_CREDENTIALS }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup environment
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $version = (Get-Content ./VERSION -Raw).Trim()
+
+          if ([string]::IsNullOrWhiteSpace($version)) {
+              throw "VERSION file is empty"
+          }
+
+          $shortSha = $env:GITHUB_SHA.Substring(0, 7)
+
+          if ($env:GITHUB_HEAD_REF) {
+              $branch = $env:GITHUB_HEAD_REF
+          } else {
+              $branch = $env:GITHUB_REF_NAME
+          }
+
+          Add-Content -Path $env:GITHUB_ENV -Value "VERSION_ID=$version"
+          Add-Content -Path $env:GITHUB_ENV -Value "COMMIT_SHORT_SHA=$shortSha"
+          Add-Content -Path $env:GITHUB_ENV -Value "COMMIT_BRANCH=$branch"
+
+          Write-Host "Version: $version"
+          Write-Host "Commit:  $shortSha"
+          Write-Host "Branch:  $branch"
+
+      - name: Configure environment
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          Add-Content -Path $env:GITHUB_PATH -Value $env:7Z_BIN
+          Add-Content -Path $env:GITHUB_PATH -Value $env:QT_BIN
+
+          if (-not (Test-Path "$env:QT_BIN\qmake.exe" -PathType Leaf)) {
+              throw "qmake.exe not found: $env:QT_BIN\qmake.exe"
+          }
+
+          if (-not (Test-Path "$env:7Z_BIN\7z.exe" -PathType Leaf)) {
+              throw "7z.exe not found: $env:7Z_BIN\7z.exe"
+          }
+
+          if (-not (Test-Path ".\scripts\build-arch.bat" -PathType Leaf)) {
+              throw "scripts\build-arch.bat not found"
+          }
+
+      - name: Check libusb for USB redirection
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $files = @(
+              ".\libs\windows\include\libusb-1.0\libusb.h",
+              ".\libs\windows\lib\x64\libusb-1.0.lib",
+              ".\libs\windows\lib\x64\libusb-1.0.dll"
+          )
+
+          $missing = @(
+              $files | Where-Object {
+                  -not (Test-Path $_ -PathType Leaf)
+              }
+          )
+
+          if ($missing.Count -gt 0) {
+              throw ("libusb binaries are not found: " + ($missing -join ", ") +
+                  ". Take include\libusb.h and VS2022\MS64\dll from libusb-1.0.30.7z of the libusb" +
+                  " release, not from the source archive. See usbredir/README.md")
+          }
+
+      - name: Show build environment
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          qmake -v
+          git --version
+          7z i
+          aws --version
+
+          & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" `
+              -latest `
+              -products "*" `
+              -property installationPath
+
+      - name: Build x64 application and MSI
+        shell: cmd
+        run: |
+          call scripts\build-arch.bat %BUILD_CONFIG%
+          if errorlevel 1 exit /b 1
+
+      - name: Check that libusb is in the build
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $deploy = ".\build\deploy-x64-${env:BUILD_CONFIG}"
+
+          if (-not (Test-Path "$deploy\libusb-1.0.dll" -PathType Leaf)) {
+              throw "libusb-1.0.dll is not in ${deploy}: the installer would be without USB redirection"
+          }
+
+
+      - name: Prepare release archive
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $source = ".\build\installer-x64-${env:BUILD_CONFIG}"
+
+          $archives = @(
+              Get-ChildItem -Path $source -Filter "*.zip" -File
+          )
+
+          if ($archives.Count -ne 1) {
+              throw "Expected one ZIP archive, found: $($archives.Count)"
+          }
+
+          $archive = $archives[0]
+
+          $archiveName = "$($archive.BaseName)-${env:COMMIT_SHORT_SHA}$($archive.Extension)"
+
+          Rename-Item -LiteralPath $archive.FullName -NewName $archiveName
+
+          $archivePath = Join-Path $archive.DirectoryName $archiveName
+
+          & 7z t $archivePath
+
+          if ($LASTEXITCODE -ne 0) {
+              throw "Archive integrity check failed"
+          }
+
+          Add-Content -Path $env:GITHUB_ENV -Value "ARCHIVE_PATH=$archivePath"
+          Add-Content -Path $env:GITHUB_ENV -Value "ARCHIVE_NAME=$archiveName"
+
+          Write-Host "Release archive: $archivePath"
+
+
+      - name: Configure S3 credentials
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          if ([string]::IsNullOrWhiteSpace($env:AWS_CONFIG_CONTENT)) {
+              throw "AWS_CONFIG variable is empty"
+          }
+
+          if ([string]::IsNullOrWhiteSpace($env:AWS_CREDENTIALS_CONTENT)) {
+              throw "AWS_CREDENTIALS secret is empty"
+          }
+
+          $awsDir = Join-Path $env:RUNNER_TEMP "aws-$env:GITHUB_RUN_ID"
+
+          New-Item -ItemType Directory -Force -Path $awsDir | Out-Null
+
+          $configPath = Join-Path $awsDir "config"
+          $credentialsPath = Join-Path $awsDir "credentials"
+
+          $utf8 = New-Object System.Text.UTF8Encoding($false)
+
+          [System.IO.File]::WriteAllText(
+              $configPath,
+              $env:AWS_CONFIG_CONTENT,
+              $utf8
+          )
+
+          [System.IO.File]::WriteAllText(
+              $credentialsPath,
+              $env:AWS_CREDENTIALS_CONTENT,
+              $utf8
+          )
+
+          Add-Content -Path $env:GITHUB_ENV -Value "AWS_CONFIG_FILE=$configPath"
+          Add-Content -Path $env:GITHUB_ENV -Value "AWS_SHARED_CREDENTIALS_FILE=$credentialsPath"
+          Add-Content -Path $env:GITHUB_ENV -Value "AWS_TEMP_DIR=$awsDir"
+
+      - name: Upload to S3
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $source = $env:ARCHIVE_PATH
+          $destination = "$($env:S3_ROOT.TrimEnd('/'))/$env:ARCHIVE_NAME"
+
+          if (-not (Test-Path $source -PathType Leaf)) {
+              throw "Archive not found: $source"
+          }
+
+          Write-Host "Uploading: $source"
+          Write-Host "Destination: $destination"
+
+          aws s3 cp $source $destination --only-show-errors
+
+          if ($LASTEXITCODE -ne 0) {
+              throw "S3 upload failed: $LASTEXITCODE"
+          }
+
+          Write-Host "Successfully uploaded: $destination"
+
+      - name: Cleanup S3 credentials
+        if: always()
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+
+          $awsDir = Join-Path $env:RUNNER_TEMP "aws-$env:GITHUB_RUN_ID"
+
+          if (Test-Path $awsDir -PathType Container) {
+              Remove-Item $awsDir -Recurse -Force
+          }
